@@ -35,7 +35,7 @@ PROVIDERS = {
     },
     "nvidia": {
         "base_url": "https://integrate.api.nvidia.com/v1",
-        "model": "meta/muse-glimmer-30b",
+        "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
         "rpm": 32, "tpm": 40000, "rpd": 3000, "tpd": 3000000,
     },
 }
@@ -86,9 +86,9 @@ def enabled_configs(environ: Mapping[str, str] | None = None) -> list[ProviderCo
             continue
         prefix = name.upper()
         model = source.get(f"{prefix}_FALLBACK_MODEL", "").strip() or str(default["model"])
-        # The old NVIDIA hosted model now returns HTTP 410. A GitHub Actions
-        # variable may still contain this old value; never keep selecting it.
-        if name == "nvidia" and model == "openai/gpt-oss-20b":
+        # Older NVIDIA model choices have returned HTTP 410 in production.
+        # Ignore stale overrides rather than repeatedly retrying retired endpoints.
+        if name == "nvidia" and model in {"openai/gpt-oss-20b", "meta/muse-glimmer-30b", "meta/llama-3.3-70b-instruct"}:
             logger.warning("Deprecated NVIDIA model override ignored; using supported default")
             model = str(default["model"])
         configs.append(ProviderConfig(
@@ -381,10 +381,7 @@ def _attempt(
                     "analysis, or commentary, following this JSON schema:\n"
                     + schema_text
                 )
-                if config.model == "meta/muse-glimmer-30b":
-                    # NVIDIA exposes 'none' to avoid consuming the short
-                    # completion budget on internal reasoning.
-                    args["reasoning_effort"] = "none"
+                
         response = client.chat.completions.create(**args)
         if not response.choices or response.choices[0].finish_reason == "length":
             raise FreeAPIError("Truncated or missing provider response.")
@@ -464,6 +461,7 @@ def generate_structured(
                 return result
         except FreeAPIError:
             continue
+    logger.warning("All enabled community providers exhausted; classification will be retried on a later run")
     raise FreeAPIError("No enabled community API could produce a validated result.")
 
 
