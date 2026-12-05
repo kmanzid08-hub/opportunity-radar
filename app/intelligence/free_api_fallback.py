@@ -461,6 +461,7 @@ def generate_structured(
                 return result
         except FreeAPIError:
             continue
+    logger.warning("All enabled community providers exhausted; classification will be retried on a later run")
     raise FreeAPIError("No enabled community API could produce a validated result.")
 
 
