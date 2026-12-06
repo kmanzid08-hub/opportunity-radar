@@ -420,9 +420,15 @@ class GeminiClient:
             raise
 
         try:
+            from app.intelligence.claim_normalization import normalize_opportunity_claims
             parsed = getattr(response, "parsed", None)
             if parsed is not None:
-                return response_schema.model_validate(parsed)
+                # Normalize only narrow contradictory claims before STRICT validation.
+                if isinstance(parsed, BaseModel):
+                    parsed = parsed.model_dump(mode="json")
+                return response_schema.model_validate(
+                    normalize_opportunity_claims(parsed, response_schema.__name__)
+                )
 
             text = getattr(response, "text", None)
             if not isinstance(text, str) or not text.strip():
@@ -430,6 +436,11 @@ class GeminiClient:
                     "Gemini returned an empty structured response."
                 )
 
+            if response_schema.__name__ == "OpportunityAnalysis":
+                import json
+                return response_schema.model_validate(
+                    normalize_opportunity_claims(json.loads(text), response_schema.__name__)
+                )
             return response_schema.model_validate_json(text)
         except (GeminiResponseError, TypeError, ValueError, ValidationError) as exc:
             from app.intelligence.downstream_diagnostics import validation_details
