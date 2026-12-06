@@ -688,6 +688,10 @@ def run_scanner() -> None:
         f"Qualifying company matches:    "
         f"{total_qualifying_matches}"
     )
+    print(
+        "  (This count covers only opportunities processed in this scan; "
+        "it is NOT the total number of current company matches.)"
+    )
     print("Finished.")
     print("=" * 60)
     # A green scheduled job must not conceal lost notices or unsuccessful
