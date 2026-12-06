@@ -143,6 +143,24 @@ class RequestBudget:
             self._last_day.append(item)
             return True
 
+    def refund_unsent(self, estimated_tokens: int) -> None:
+        """Release a local reservation if the shared quota refused the call.
+
+        No external request was made. Avoid artificially exhausting the local
+        minute/day counters because another process consumed central capacity.
+        """
+        with self._lock:
+            matching = next(
+                (item for item in reversed(self._last_minute)
+                 if item[1] == estimated_tokens), None
+            )
+            if matching is not None:
+                self._last_minute.remove(matching)
+                try:
+                    self._last_day.remove(matching)
+                except ValueError:
+                    pass
+
     def pause(self, seconds: float) -> None:
         with self._lock:
             self._disabled_until = max(self._disabled_until, self.clock() + seconds)
@@ -342,6 +360,7 @@ def _attempt(
         logger.info("AI provider deferred provider=%s reason=local_budget estimated_tokens=%s", config.name, estimated_tokens)
         raise FreeAPIError(f"{config.name} local provider budget unavailable")
     if not _reserve_shared_budget(config, estimated_tokens):
+        budget.refund_unsent(estimated_tokens)
         logger.info("AI provider deferred provider=%s reason=shared_budget estimated_tokens=%s", config.name, estimated_tokens)
         raise FreeAPIError(f"{config.name} shared provider budget unavailable")
 
