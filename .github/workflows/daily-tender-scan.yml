@@ -1,5 +1,5 @@
 name: Daily tender scan
-# Production smoke check for reduced-load AI classification recovery.
+# Production smoke check: safe provider diagnostics and bounded opportunity prompts.
 
 on:
   schedule:
