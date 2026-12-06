@@ -34,7 +34,11 @@ def test_refund_unsent_does_not_touch_other_reservations():
 
 
 def test_shared_rejection_refunds_local_budget(monkeypatch):
-    cfg = config()
+    old = config()
+    cfg = fallback.ProviderConfig(
+        name=old.name, model=old.model, base_url=old.base_url,
+        api_key=old.api_key, rpm=1, tpm=5000, rpd=1, tpd=5000,
+    )
     budget = fallback.RequestBudget(cfg)
     monkeypatch.setattr(fallback, "_get_budget", lambda _: budget)
     monkeypatch.setattr(fallback, "_reserve_shared_budget", lambda *_: False)
