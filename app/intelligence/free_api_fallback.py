@@ -18,7 +18,7 @@ import os
 import time
 from typing import Any, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import select, text
 
 logger = logging.getLogger(__name__)
@@ -331,17 +331,19 @@ def _attempt(
         json.dumps(response_schema.model_json_schema(), ensure_ascii=False)
         if response_schema is not None else ""
     )
-    completion_allowance = 2200 if response_schema is not None else 1200
+    # A moderately larger NVIDIA allowance avoids truncating detailed tenders.
+    # Groq remains conservative to respect the smaller free-tier TPM budget.
+    completion_allowance = (3000 if config.name == "nvidia" else 2000) if response_schema is not None else 1200
     estimated_tokens = _reserve_usage(
         prompt, system_instruction, schema_text, completion_allowance
     )
     budget = _get_budget(config)
-    if not budget.reserve(estimated_tokens) or not _reserve_shared_budget(
-        config, estimated_tokens
-    ):
-        raise FreeAPIError(
-            f"{config.name} budget unavailable for this request or document"
-        )
+    if not budget.reserve(estimated_tokens):
+        logger.info("AI provider deferred provider=%s reason=local_budget estimated_tokens=%s", config.name, estimated_tokens)
+        raise FreeAPIError(f"{config.name} local provider budget unavailable")
+    if not _reserve_shared_budget(config, estimated_tokens):
+        logger.info("AI provider deferred provider=%s reason=shared_budget estimated_tokens=%s", config.name, estimated_tokens)
+        raise FreeAPIError(f"{config.name} shared provider budget unavailable")
 
     # Shared user/workspace interactive AI limits still apply, and are charged
     # only for calls actually sent to the external API.
@@ -383,15 +385,46 @@ def _attempt(
                 )
                 
         response = client.chat.completions.create(**args)
-        if not response.choices or response.choices[0].finish_reason == "length":
-            raise FreeAPIError("Truncated or missing provider response.")
-        body = response.choices[0].message.content
-        if not isinstance(body, str) or not body.strip():
-            raise FreeAPIError("Empty provider response.")
-        result: ResponseModel | str = (
-            response_schema.model_validate_json(body)
-            if response_schema is not None else body.strip()
+        usage = getattr(response, "usage", None)
+        if not response.choices:
+            logger.warning("AI response rejected provider=%s reason=no_choices", config.name)
+            raise FreeAPIError("No provider choices.")
+        choice = response.choices[0]
+        finish_reason = getattr(choice, "finish_reason", None)
+        body = getattr(choice.message, "content", None)
+        logger.info(
+            "AI provider response provider=%s finish_reason=%s content_present=%s "
+            "input_tokens=%s output_tokens=%s",
+            config.name, finish_reason or "unknown",
+            isinstance(body, str) and bool(body.strip()),
+            getattr(usage, "prompt_tokens", "unknown"),
+            getattr(usage, "completion_tokens", "unknown"),
         )
+        if finish_reason == "length":
+            logger.warning("AI response rejected provider=%s reason=truncated", config.name)
+            raise FreeAPIError("Truncated provider response.")
+        if not isinstance(body, str) or not body.strip():
+            logger.warning("AI response rejected provider=%s reason=empty_content", config.name)
+            raise FreeAPIError("Empty provider response.")
+        if response_schema is not None:
+            cleaned = body.strip()
+            # Some OpenAI-compatible endpoints wrap otherwise valid JSON in a fence.
+            if cleaned.startswith("```") and cleaned.endswith("```"):
+                cleaned = cleaned.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+            try:
+                result = response_schema.model_validate_json(cleaned)
+            except ValidationError as exc:
+                # Never log response content or proprietary input.
+                logger.warning(
+                    "AI response rejected provider=%s reason=schema_validation "
+                    "fields=%s error_codes=%s",
+                    config.name,
+                    ",".join(str(e.get("loc", ("unknown",))[0]) for e in exc.errors()[:5]),
+                    ",".join(str(e.get("type", "unknown")) for e in exc.errors()[:5]),
+                )
+                raise FreeAPIError("Invalid structured provider response.") from None
+        else:
+            result = body.strip()
         usage = getattr(response, "usage", None)
         logger.info(
             "Community API usage provider=%s stage=%s input_tokens=%s "
