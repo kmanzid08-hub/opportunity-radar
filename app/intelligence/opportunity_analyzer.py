@@ -172,11 +172,14 @@ def analyze_opportunity(
             except openai_fallback.OpenAIFallbackError:
                 pass
 
-        from app.intelligence.downstream_diagnostics import validation_details
-
-        error = ValueError("Applicant eligibility quote is not supported by page content.")
-        raise GeminiResponseError(
-            str(error),
-            validation_details=validation_details(error, OpportunityAnalysis),
+        # The model claimed a legally material eligibility restriction that
+        # cannot be verified in the supplied notice. Discard ONLY that
+        # unsupported assertion; never assert eligibility from inference.
+        # The remaining analysis remains subject to all existing validators.
+        import logging
+        from app.intelligence.schemas import BidderEligibility
+        logging.getLogger(__name__).warning(
+            "Unverifiable bidder eligibility discarded; retaining UNKNOWN eligibility"
         )
+        result.bidder_eligibility = BidderEligibility()
     return result
