@@ -370,14 +370,21 @@ def _attempt(
             "stream": False,
         }
         if response_schema is not None:
+            if config.name == "nvidia" and config.model == "nvidia/nemotron-3.5-lightning-30b-a3b":
+                # NVIDIA documents disabling reasoning for JSON responses:
+                # reasoning otherwise consumes max_tokens before final content.
+                # This is model-specific; do not forward this parameter to Groq.
+                args["extra_body"] = {
+                    "chat_template_kwargs": {"enable_thinking": False}
+                }
+                args["response_format"] = {"type": "json_object"}
             if config.name == "groq":
                 # The supported GPT-OSS 120B model offers best-effort JSON
                 # schema mode. Strict mode is unsuitable for optional fields.
                 args["response_format"] = _schema_response_format(response_schema)
             else:
-                # Muse Glimmer offers a live prototype endpoint but does not
-                # advertise native JSON schema mode. Demand a JSON object
-                # and validate it against our unchanged Pydantic model.
+                # Demand JSON that satisfies our unchanged Pydantic schema.
+                # JSON mode constrains syntax, not the legal evidence checks.
                 args["messages"][0]["content"] += (
                     "\nReturn ONLY a valid JSON object, without code fences, "
                     "analysis, or commentary, following this JSON schema:\n"
