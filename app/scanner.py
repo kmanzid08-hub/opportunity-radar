@@ -288,6 +288,32 @@ def match_saved_opportunity(
         opportunity_id,
         profiles=profiles,
     )
+    from app.intelligence.matching_engine import (
+        match_exclusion_reasons,
+        profile_evidence_counts,
+    )
+    profiles_by_id = {profile.company_id: profile for profile in profiles}
+    for outcome in outcomes:
+        profile = profiles_by_id.get(outcome.company_id)
+        threshold = profile.minimum_score if profile else 70
+        match = outcome.match
+        reason = ",".join(match_exclusion_reasons(outcome, threshold))
+        print(
+            f"Match diagnostic opportunity={opportunity_id} "
+            f"company={outcome.company_id} status={outcome.status.value} "
+            f"score={match.score if match else 'unknown'} "
+            f"threshold={threshold} "
+            f"strength={match.match_strength.value if match else 'unknown'} "
+            f"eligibility={match.applicant_eligibility.value if match else 'unknown'} "
+            f"qualifies={outcome.qualifies_for_feed} reason={reason}"
+        )
+        if profile is not None:
+            coverage = profile_evidence_counts(profile)
+            print(
+                f"Profile evidence company={outcome.company_id} "
+                f"services={coverage['services']} capabilities={coverage['capabilities']} "
+                f"expertise={coverage['expertise']} experience_entries={coverage['experience_entries']}"
+            )
     try:
         triage_outcomes = triage_verified_opportunity(
             opportunity_id, profiles=profiles, matches=outcomes,
