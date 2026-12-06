@@ -112,3 +112,7 @@ jobs:
       - name: Match existing verified notices to new business profiles
         if: ${{ success() || steps.ingestion.outcome == 'failure' }}
         run: python -m app.backfill_matches
+
+      - name: Audit current company matching decisions
+        if: ${{ success() || steps.ingestion.outcome == 'failure' }}
+        run: python -m app.match_audit
