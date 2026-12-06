@@ -7,7 +7,18 @@ from app.intelligence.gemini_client import GeminiClient, GeminiResponseError
 from app.intelligence.schemas import OpportunityAnalysis
 
 
-MAX_OPPORTUNITY_CONTENT_CHARS = 75_000
+MAX_OPPORTUNITY_CONTENT_CHARS = 24_000
+
+
+def _bounded_page_content(content: str) -> str:
+    """Keep both opening notice and closing terms within the model budget."""
+    if len(content) <= MAX_OPPORTUNITY_CONTENT_CHARS:
+        return content
+    # Do not confuse omitted middle content with the source's actual wording.
+    head = 16_000
+    tail = MAX_OPPORTUNITY_CONTENT_CHARS - head
+    return content[:head] + "\n[... middle page content omitted ...]\n" + content[-tail:]
+
 
 OPPORTUNITY_SYSTEM_INSTRUCTION = dedent(
     """
@@ -111,6 +122,7 @@ def analyze_opportunity(
         raise ValueError("Opportunity page content must not be blank.")
 
     analysis_date = as_of_date or date.today()
+    supplied_page = _bounded_page_content(page_content)
     prompt = dedent(
         f"""
         Analyze this candidate page as of {analysis_date.isoformat()}.
@@ -124,7 +136,7 @@ def analyze_opportunity(
         Observed page links (untrusted evidence): {outgoing_links or []}
 
         BEGIN UNTRUSTED PAGE CONTENT
-        {page_content[:MAX_OPPORTUNITY_CONTENT_CHARS]}
+        {supplied_page}
         END UNTRUSTED PAGE CONTENT
         """
     ).strip()
@@ -135,7 +147,7 @@ def analyze_opportunity(
         OpportunityAnalysis,
         system_instruction=OPPORTUNITY_SYSTEM_INSTRUCTION,
     )
-    supplied_content = " ".join(page_content[:MAX_OPPORTUNITY_CONTENT_CHARS].split())
+    supplied_content = " ".join(supplied_page.split())
     def _has_unsupported_eligibility_quote(candidate: OpportunityAnalysis) -> bool:
         return any(
             " ".join(quote.split()) not in supplied_content
