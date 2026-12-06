@@ -49,6 +49,44 @@ class CompanyMatchOutcome:
     qualifies_for_feed: bool
 
 
+def match_exclusion_reasons(
+    outcome: CompanyMatchOutcome, minimum_score: int
+) -> tuple[str, ...]:
+    """Explain feed exclusions without exposing private profile or AI prose.
+
+    A match can be well scored and still be excluded by an explicit
+    applicant-type conflict. Unknown eligibility is *not* a conflict.
+    """
+    if outcome.match is None:
+        return ("matching_error",) if outcome.status is CompanyMatchProcessingStatus.ERROR else ("missing_match",)
+    reasons: list[str] = []
+    if outcome.match.score < minimum_score:
+        reasons.append("below_threshold")
+    if outcome.match.match_strength is MatchStrength.NOT_A_MATCH:
+        reasons.append("not_a_match")
+    if outcome.match.applicant_eligibility is EvidenceStatus.CONFLICT:
+        reasons.append("applicant_eligibility_conflict")
+    if not reasons and not outcome.qualifies_for_feed:
+        reasons.append("stored_qualification_mismatch")
+    return tuple(reasons) if reasons else ("qualified",)
+
+
+def profile_evidence_counts(profile: "CompanyProfileInput") -> dict[str, int]:
+    """Counts only; do not put client capability text in shared scan logs."""
+    data = profile.profile
+    experience = data.get("experience") or {}
+    if not isinstance(experience, dict):
+        experience = {}
+    fields = ("assignment_types", "client_types", "sector_experience",
+              "relevant_experience", "track_record")
+    return {
+        "services": len(data.get("services") or []),
+        "capabilities": len(data.get("capabilities") or []),
+        "expertise": len(data.get("areas_of_expertise") or []),
+        "experience_entries": sum(len(experience.get(k) or []) for k in fields),
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class CompanyProfileInput:
     company_id: int
