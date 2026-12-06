@@ -103,7 +103,7 @@ jobs:
           fi
 
       - name: Verify conservative classification repairs
-        run: python -m pytest -q tests/test_conservative_ai_normalization.py tests/test_ai_response_recovery_20261206.py tests/test_unverified_bidder_evidence_recovery.py tests/test_nvidia_structured_json_mode.py
+        run: python -m pytest -q tests/test_conservative_ai_normalization.py tests/test_ai_response_recovery_20261206.py tests/test_unverified_bidder_evidence_recovery.py tests/test_nvidia_structured_json_mode.py tests/test_ai_quota_refund.py
 
       - name: Scan and qualify newly discovered opportunities with AI
         id: ingestion
