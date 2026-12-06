@@ -412,7 +412,13 @@ def _attempt(
             if cleaned.startswith("```") and cleaned.endswith("```"):
                 cleaned = cleaned.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
             try:
-                result = response_schema.model_validate_json(cleaned)
+                if response_schema.__name__ == "OpportunityAnalysis":
+                    from app.intelligence.claim_normalization import normalize_opportunity_claims
+                    result = response_schema.model_validate(
+                        normalize_opportunity_claims(json.loads(cleaned), response_schema.__name__)
+                    )
+                else:
+                    result = response_schema.model_validate_json(cleaned)
             except ValidationError as exc:
                 # Never log response content or proprietary input.
                 logger.warning(
