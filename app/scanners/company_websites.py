@@ -577,6 +577,11 @@ class CompanyWebsiteScanner(BaseScanner):
             # Retry these sites alone, even if the normal scan interval has
             # not elapsed. Never reset their checkpoint simply to force a run.
             for source in active_sources:
+                # Job in Rwanda is handled by its dedicated listing parser.
+                # Keep the source registered, but never submit its index pages
+                # to generic publisher extraction.
+                if self._normalise_domain(source.domain or urlparse(source.monitor_url or "").netloc) == "jobinrwanda.com":
+                    continue
                 # If a crawl completed but its downstream AI/matching failed,
                 # its completion checkpoint remains older than the start.
                 # Apply a short retry cooldown instead of repeatedly spending
@@ -773,6 +778,9 @@ class CompanyWebsiteScanner(BaseScanner):
 
         if not base_domain:
             return []
+        if base_domain == "jobinrwanda.com":
+            return []  # dedicated scanner owns this domain
+
 
         queue: list[
             tuple[
@@ -1001,12 +1009,11 @@ class CompanyWebsiteScanner(BaseScanner):
         ):
             return None
 
-        if not title:
-            title = self._title_from_url(
-                page_url
-            )
-
-        if not title:
+        # An index page is useful for discovering links, not a single notice.
+        # Do not manufacture a title from its URL when no actual heading exists.
+        if not title or self._is_navigation_title(title):
+            return None
+        if not self._has_listing_evidence(title, description, soup):
             return None
 
         return RawOpportunity(
@@ -1260,38 +1267,38 @@ class CompanyWebsiteScanner(BaseScanner):
             in self.OPPORTUNITY_TERMS
         )
 
+    @staticmethod
+    def _is_navigation_title(title: str) -> bool:
+        normalized = " ".join(title.casefold().split()).strip(" :-|")
+        return normalized in {
+            "main navigation", "navigation", "menu", "home", "jobs", "tenders",
+            "procurement", "opportunities", "careers", "latest jobs", "latest tenders",
+            "vacancies", "consultancy", "consultancies", "announcements", "notices",
+            "downloads", "search", "search results", "skip to main content",
+        }
+
+    def _has_listing_evidence(self, title: str, description: str, soup: BeautifulSoup) -> bool:
+        # A specific notice heading or a genuine detail body is required;
+        # generic index headings alone must never become opportunities.
+        if self._is_navigation_title(title):
+            return False
+        return bool(description and len(description) >= self.MIN_PAGE_TEXT_LENGTH)
+
     def _extract_title(
         self,
         soup: BeautifulSoup,
     ) -> str:
 
         for selector in (
-            "main h1",
-            "article h1",
-            ".page-title",
-            ".entry-title",
-            ".post-title",
-            ".tender-title",
-            ".opportunity-title",
-            ".procurement-title",
-            "h1",
-            "h2",
+            "main h1", "article h1", ".page-title", ".entry-title",
+            ".post-title", ".tender-title", ".opportunity-title",
+            ".procurement-title", "h1", "main h2", "article h2", "h2",
         ):
-            element = (
-                soup.select_one(
-                    selector
-                )
-            )
-
-            if element is not None:
-                title = self._clean_text(
-                    element.get_text(
-                        " ",
-                        strip=True,
-                    )
-                )
-
-                if title:
+            for element in soup.select(selector):
+                if element.find_parent(["nav", "header", "footer", "aside"]) or element.find_parent(attrs={"role": "navigation"}):
+                    continue
+                title = self._clean_text(element.get_text(" ", strip=True))
+                if title and not self._is_navigation_title(title):
                     return title
 
         og_title = soup.select_one(
@@ -1305,16 +1312,13 @@ class CompanyWebsiteScanner(BaseScanner):
                 )
             )
 
-            if title:
+            if title and not self._is_navigation_title(title):
                 return title
 
         if soup.title is not None:
-            return self._clean_text(
-                soup.title.get_text(
-                    " ",
-                    strip=True,
-                )
-            )
+            title = self._clean_text(soup.title.get_text(" ", strip=True))
+            if not self._is_navigation_title(title):
+                return title
 
         return ""
 
@@ -1363,6 +1367,8 @@ class CompanyWebsiteScanner(BaseScanner):
                 "iframe, "
                 ".menu, "
                 ".navigation, "
+                "[role=navigation], "
+                "[aria-hidden=true], "
                 ".breadcrumb, "
                 ".social-share, "
                 ".share, "
