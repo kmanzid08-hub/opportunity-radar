@@ -1282,7 +1282,24 @@ class CompanyWebsiteScanner(BaseScanner):
         # generic index headings alone must never become opportunities.
         if self._is_navigation_title(title):
             return False
-        return bool(description and len(description) >= self.MIN_PAGE_TEXT_LENGTH)
+        if not description or len(description) < self.MIN_PAGE_TEXT_LENGTH:
+            return False
+        # Pages linking to several different notices are discovery indexes,
+        # unless their own heading identifies a specific procurement.
+        heading = title.casefold()
+        specific = any(term in heading for term in self.OPPORTUNITY_TERMS)
+        if not specific:
+            notice_links = {
+                anchor.get("href")
+                for anchor in soup.select("main a[href], article a[href]")
+                if anchor.get("href") and any(
+                    term in self._clean_text(anchor.get_text(" ", strip=True)).casefold()
+                    for term in self.OPPORTUNITY_TERMS
+                )
+            }
+            if len(notice_links) >= 3:
+                return False
+        return True
 
     def _extract_title(
         self,
