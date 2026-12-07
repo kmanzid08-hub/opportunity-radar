@@ -102,29 +102,38 @@ def main() -> None:
         "%s verified notices needing matching; processing up to %s",
         len(profiles), len(opportunities), len(todo), limit,
     )
+    _process_batch(todo, limit=limit, profiles=profiles)
+
+
+def _process_batch(todo: list[int], *, limit: int, profiles) -> None:
     completed = 0
     matched = 0
     errors = 0
-    for opportunity_id in todo[:limit]:
+    attempted_ids = todo[:limit]
+    for opportunity_id in attempted_ids:
         try:
             outcomes = match_verified_opportunity(
                 opportunity_id, profiles=profiles
             )
             matched += sum(item.qualifies_for_feed for item in outcomes)
-            errors += sum(
+            match_errors = sum(
                 item.status is CompanyMatchProcessingStatus.ERROR
                 for item in outcomes
             )
+            errors += match_errors
             triage_verified_opportunity(
                 opportunity_id, profiles=profiles, matches=outcomes
             )
-            completed += 1
+            if not match_errors:
+                completed += 1
         except Exception:
             errors += 1
             log.exception("Backfill failed for opportunity_id=%s", opportunity_id)
     log.info(
-        "Backfill complete: processed=%s qualifying_matches=%s errors=%s remaining=%s",
-        completed, matched, errors, max(0, len(todo) - limit),
+        "Backfill complete: processed=%s qualifying_matches=%s errors=%s "
+        "remaining=%s attempted=%s retry_needed=%s",
+        completed, matched, errors, len(todo) - completed,
+        len(attempted_ids), len(attempted_ids) - completed,
     )
 
 

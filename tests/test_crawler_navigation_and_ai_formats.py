@@ -44,3 +44,15 @@ def test_recover_unambiguous_formats_without_inventing_claims():
 def test_conflicting_decision_alias_not_silently_removed():
     data = {"decision": "REVIEW", "decision_verb": "ACCEPT"}
     assert "decision_verb" in normalize_opportunity_claims(data, "OpportunityAnalysis")
+
+
+def test_short_repost_requires_unambiguous_notice_link():
+    scanner = CompanyWebsiteScanner()
+    for html in (
+        '<main><h1>RFP for consultancy</h1><a href="https://issuer.test/">Homepage</a></main>',
+        '<main><h1>Tenders</h1><a href="https://issuer.test/one">Original notice</a></main>',
+        '<main><h1>RFP for consultancy</h1><a href="https://issuer.test/a">Original notice</a>'
+        '<a href="https://issuer.test/b">Next</a></main>',
+    ):
+        soup = BeautifulSoup(html, "html.parser")
+        assert scanner._build_page_opportunity(soup, "https://portal.test/", None, "Portal") is None

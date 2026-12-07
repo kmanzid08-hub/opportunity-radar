@@ -67,7 +67,7 @@ jobs:
               "confidence=90, reason='Publishes procurement notices'."
           )
           response = api.chat.completions.create(
-              model="meta/muse-glimmer-30b",
+              model="nvidia/nemotron-3.5-lightning-30b-a3b",
               messages=[
                   {"role": "system", "content": (
                       "Respond with a valid JSON object only, with fields "
@@ -76,7 +76,8 @@ jobs:
                   )},
                   {"role": "user", "content": prompt},
               ],
-              reasoning_effort="none",
+              response_format={"type": "json_object"},
+              extra_body={"chat_template_kwargs": {"enable_thinking": False}},
               max_tokens=800,
               stream=False,
           )
@@ -86,6 +87,6 @@ jobs:
           assert parsed.confidence >= 70
           print(
               "NVIDIA authenticated synthetic structured classification: PASS "
-              "(model=meta/muse-glimmer-30b, schema=SourceAnalysis)"
+              "(model=nvidia/nemotron-3.5-lightning-30b-a3b, schema=SourceAnalysis)"
           )
           PY

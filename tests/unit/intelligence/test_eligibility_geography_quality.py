@@ -158,8 +158,8 @@ def test_analyzer_requires_a_supported_quote_not_invented_permissions():
         page_content="Individual consultants only. Submit a CV.", **kwargs
     )
     assert valid.bidder_eligibility.allowed_applicant_types[0].value == "INDIVIDUAL"
-    with pytest.raises(GeminiResponseError, match="quote is not supported"):
-        analyze_opportunity(page_content="No applicant type specified.", **kwargs)
+    unknown = analyze_opportunity(page_content="No applicant type specified.", **kwargs)
+    assert unknown.bidder_eligibility == BidderEligibility()
 
 
 @pytest.mark.parametrize("readiness", ["UNKNOWN", "NEEDS_WORK"])
@@ -442,9 +442,10 @@ def test_unsupported_ai_eligibility_quote_uses_only_page_verified_backup(monkeyp
     backup.assert_called_once()
 
     backup.return_value = _analysis(bidder_eligibility=eligibility(["INDIVIDUAL"]))
-    with pytest.raises(GeminiResponseError, match="quote is not supported"):
-        analyze_opportunity(
-            source_url="https://example.test/tender",
-            page_content="No applicant type specified.",
-            client=client,
-        )
+    unknown = analyze_opportunity(
+        source_url="https://example.test/tender",
+        page_content="No applicant type specified.",
+        client=client,
+    )
+    assert unknown.bidder_eligibility == BidderEligibility()
+    assert backup.call_count == 2

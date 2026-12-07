@@ -1004,16 +1004,16 @@ class CompanyWebsiteScanner(BaseScanner):
             )
         )
 
-        if not self._looks_like_opportunity(
-            combined_text
-        ):
-            return None
-
-        # An index page is useful for discovering links, not a single notice.
-        # Do not manufacture a title from its URL when no actual heading exists.
+        # An index page is useful for discovery, not a single notice.
         if not title or self._is_navigation_title(title):
             return None
-        if not self._has_listing_evidence(title, description, soup):
+        # A short repost may explicitly point to one original notice.
+        # Keep that provenance without fetching the linked page here.
+        linked_repost = self._is_short_linked_repost(title, description, soup)
+        if not linked_repost and (
+            not self._looks_like_opportunity(combined_text)
+            or not self._has_listing_evidence(title, description, soup)
+        ):
             return None
 
         return RawOpportunity(
@@ -1276,6 +1276,31 @@ class CompanyWebsiteScanner(BaseScanner):
             "vacancies", "consultancy", "consultancies", "announcements", "notices",
             "downloads", "search", "search results", "skip to main content",
         }
+
+    def _is_short_linked_repost(self, title: str, description: str, soup: BeautifulSoup) -> bool:
+        if len(description) >= self.MIN_PAGE_TEXT_LENGTH:
+            return False
+        heading = title.casefold()
+        if not (
+            re.match(r"^(rfp|rfq|eoi)\s+\S", heading)
+            or any(term in heading for term in self.OPPORTUNITY_TERMS)
+        ):
+            return False
+        links = [
+            anchor for anchor in soup.select("main a[href], article a[href]")
+            if not anchor.find_parent(["nav", "header", "footer", "aside"])
+        ]
+        if len(links) != 1:
+            return False
+        anchor = links[0]
+        label = self._clean_text(anchor.get_text(" ", strip=True)).casefold()
+        if label not in {"original notice", "official notice", "original tender notice"}:
+            return False
+        try:
+            target = urlparse(str(anchor.get("href", "")))
+            return target.scheme in {"http", "https"} and bool(target.hostname)
+        except ValueError:
+            return False
 
     def _has_listing_evidence(self, title: str, description: str, soup: BeautifulSoup) -> bool:
         # A specific notice heading or a genuine detail body is required;

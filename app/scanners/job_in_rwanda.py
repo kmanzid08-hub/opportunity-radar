@@ -662,8 +662,8 @@ class JobInRwandaScanner(BaseScanner):
             preview.get("title")
         )
 
-        if not self._valid_listing_title(title):
-            title = self._title_from_url(listing_url)
+        # A preview without a title is not enough evidence that the URL
+        # represents a usable notice. Detail pages are evaluated separately.
         if not self._valid_listing_title(title):
             return None
 
