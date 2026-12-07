@@ -5,6 +5,7 @@ Only discard self-contradictory claims which the strict Pydantic schema rejects.
 """
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 import logging
 
@@ -15,6 +16,31 @@ def normalize_opportunity_claims(data: Any, schema_name: str) -> Any:
     if schema_name != "OpportunityAnalysis" or not isinstance(data, dict):
         return data
     data = dict(data)
+    # Normalize representation only. Never split or infer substantive claims.
+    # The documented decision field remains authoritative.
+    if "decision" in data and "decision_verb" in data:
+        if data["decision_verb"] == data["decision"]:
+            data.pop("decision_verb")
+    for field in (
+        "delivery_countries", "eligibility_countries", "services_required",
+        "eligibility_requirements", "experience_requirements",
+        "qualification_requirements", "required_documents", "deliverables",
+        "contact_information", "evidence",
+    ):
+        value = data.get(field)
+        if isinstance(value, str) and value.strip():
+            data[field] = [value.strip()]
+        elif field in data and (value is None or value == ""):
+            data[field] = []
+    for field in ("publication_date", "deadline"):
+        value = data.get(field)
+        if isinstance(value, str) and len(value) > 10 and value[10] in ("T", " "):
+            try:
+                parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            # Retain the calendar date actually written; do not convert time zones.
+            data[field] = parsed.date().isoformat()
     eligibility = data.get("bidder_eligibility")
     if isinstance(eligibility, dict):
         eligibility = dict(eligibility)

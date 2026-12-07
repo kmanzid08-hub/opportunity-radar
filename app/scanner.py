@@ -410,7 +410,9 @@ def run_scanner() -> None:
         local_hour = datetime.now(timezone.utc).astimezone(
             ZoneInfo("Africa/Kigali")
         ).hour
-        if local_hour != 8:
+        # Allow an explicit smoke scan and a wider morning window because
+        # GitHub scheduled workflows can be delayed.
+        if local_hour not in {8, 9, 10} and os.getenv("FORCE_JOB_BOARD_SCAN", "").lower() not in {"1", "true", "yes"}:
             scanners = [item for item in scanners if isinstance(item, CompanyWebsiteScanner)]
     try:
         company_profiles = load_active_company_profiles(None)

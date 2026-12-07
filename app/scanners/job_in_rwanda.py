@@ -533,11 +533,14 @@ class JobInRwandaScanner(BaseScanner):
 
         structured_data = self._extract_structured_data(soup)
 
-        title = self._first_valid_text(
-            self._extract_detail_title(soup),
-            structured_data.get("title"),
-            preview.get("title"),
-            self._title_from_url(listing_url),
+        title = next(
+            (value for candidate in (
+                structured_data.get("title"),
+                self._extract_detail_title(soup),
+                preview.get("title"),
+                self._title_from_url(listing_url),
+            ) if (value := self._clean_text(candidate)) and self._valid_listing_title(value)),
+            "",
         )
 
         detail_organisation = (
@@ -659,7 +662,9 @@ class JobInRwandaScanner(BaseScanner):
             preview.get("title")
         )
 
-        if not title:
+        if not self._valid_listing_title(title):
+            title = self._title_from_url(listing_url)
+        if not self._valid_listing_title(title):
             return None
 
         description = self._clean_text(
@@ -709,6 +714,14 @@ class JobInRwandaScanner(BaseScanner):
             "html.parser",
         )
 
+    @staticmethod
+    def _valid_listing_title(title: str) -> bool:
+        return bool(title) and " ".join(title.casefold().split()).strip(" :-|") not in {
+            "main navigation", "navigation", "menu", "home", "jobs", "tenders",
+            "consultancy", "search", "search results", "skip to main content",
+            "latest jobs", "latest tenders", "job in rwanda", "read more", "apply",
+        }
+
     def _extract_detail_title(
         self,
         soup: BeautifulSoup,
@@ -728,17 +741,12 @@ class JobInRwandaScanner(BaseScanner):
         )
 
         for selector in selectors:
-            element = soup.select_one(selector)
-
-            if element is None:
-                continue
-
-            title = self._clean_text(
-                element.get_text(" ", strip=True)
-            )
-
-            if title:
-                return title
+            for element in soup.select(selector):
+                if element.find_parent(["nav", "header", "footer", "aside"]) or element.find_parent(attrs={"role": "navigation"}):
+                    continue
+                title = self._clean_text(element.get_text(" ", strip=True))
+                if self._valid_listing_title(title):
+                    return title
 
         og_title = soup.select_one(
             'meta[property="og:title"]'
@@ -749,15 +757,18 @@ class JobInRwandaScanner(BaseScanner):
                 og_title.get("content")
             )
 
-            if title:
-                return self._remove_site_name(title)
+            title = self._remove_site_name(title)
+            if self._valid_listing_title(title):
+                return title
 
         if soup.title is not None:
             title = self._clean_text(
                 soup.title.get_text(" ", strip=True)
             )
 
-            return self._remove_site_name(title)
+            title = self._remove_site_name(title)
+            if self._valid_listing_title(title):
+                return title
 
         return ""
 
