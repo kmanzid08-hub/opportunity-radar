@@ -195,9 +195,8 @@ def test_new_delivery_geo_rematches_but_provenance_only_enrichment_keeps_cache(
     assert matcher.call_args.kwargs["opportunity"].country == "Ghana"
 
 
-def test_crawler_captures_links_without_expanding_fetches(monkeypatch):
+def test_crawler_captures_links_without_expanding_fetches():
     crawler = CompanyWebsiteScanner()
-    monkeypatch.setattr(crawler, "_looks_like_opportunity", lambda _: True)
     soup = BeautifulSoup(
         '<h1>RFP for consultancy</h1><main>Specific notice <a href="https://issuer.test/notices/123">Original notice</a></main>',
         "html.parser",

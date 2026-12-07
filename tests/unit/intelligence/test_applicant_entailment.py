@@ -141,12 +141,12 @@ def test_direct_quote_still_must_occur_on_page():
     client.generate_structured.return_value = _analysis(
         bidder_eligibility=restriction([DIRECT[0][0]])
     )
-    with pytest.raises(GeminiResponseError, match="quote is not supported"):
-        analyze_opportunity(
-            source_url="https://example.test/",
-            page_content="CVs required",
-            client=client,
-        )
+    result = analyze_opportunity(
+        source_url="https://example.test/",
+        page_content="CVs required",
+        client=client,
+    )
+    assert result.bidder_eligibility == BidderEligibility()
     client.generate_structured.assert_called_once()
 
 
