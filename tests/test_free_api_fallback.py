@@ -52,7 +52,7 @@ def test_generic_text_requires_explicit_privacy_opt_in(monkeypatch):
 
 def configured(name="groq", **overrides):
     d = dict(
-        name=name, model="openai/gpt-oss-120b" if name == "groq" else "meta/muse-glimmer-30b",
+        name=name, model="openai/gpt-oss-120b" if name == "groq" else "nvidia/nemotron-3.5-lightning-30b-a3b",
         base_url="https://api.groq.com/openai/v1"
         if name == "groq" else "https://integrate.api.nvidia.com/v1",
         api_key="fake-only", rpm=25, tpm=7000, rpd=900, tpd=180000,
@@ -170,10 +170,11 @@ def test_nvidia_uses_available_model_and_validates_locally(monkeypatch):
         ),
     )
     assert free.generate_structured("some notice", Sample).value == 13
-    assert capture["model"] == "meta/muse-glimmer-30b"
-    assert "response_format" not in capture
+    assert capture["model"] == "nvidia/nemotron-3.5-lightning-30b-a3b"
+    assert capture["response_format"] == {"type": "json_object"}
     assert "JSON schema" in capture["messages"][0]["content"]
-    assert capture["reasoning_effort"] == "none"
+    assert capture["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert "reasoning_effort" not in capture
 
 
 def test_provider_rate_limit_opens_cooldown_and_falls_through(monkeypatch):
@@ -351,7 +352,7 @@ def test_nvidia_deprecated_model_env_override_is_replaced(monkeypatch):
     monkeypatch.delenv("GROQ_FALLBACK_ENABLED", raising=False)
     (config,) = free.enabled_configs()
     assert config.name == "nvidia"
-    assert config.model == "meta/muse-glimmer-30b"
+    assert config.model == "nvidia/nemotron-3.5-lightning-30b-a3b"
 
 
 def test_nvidia_410_opens_model_circuit_for_24h_and_falls_back(monkeypatch):

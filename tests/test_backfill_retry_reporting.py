@@ -1,10 +1,21 @@
-import logging
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from app import backfill_matches
 
 
-def test_failed_matches_are_reported_as_pending(monkeypatch, caplog):
+def _mock_log(monkeypatch):
+    log = Mock()
+    monkeypatch.setattr(backfill_matches, "log", log)
+    return log
+
+
+def _last_message(log):
+    template, *args = log.info.call_args.args
+    return template % tuple(args)
+
+
+def test_failed_matches_are_reported_as_pending(monkeypatch):
     status = backfill_matches.CompanyMatchProcessingStatus
     outcomes = {
         1: [
@@ -19,13 +30,13 @@ def test_failed_matches_are_reported_as_pending(monkeypatch, caplog):
     )
     monkeypatch.setattr(backfill_matches, "triage_verified_opportunity", lambda *args, **kwargs: None)
 
-    with caplog.at_level(logging.INFO, logger=backfill_matches.log.name):
-        backfill_matches._process_batch([1, 2, 3], limit=2, profiles=[])
+    log = _mock_log(monkeypatch)
+    backfill_matches._process_batch([1, 2, 3], limit=2, profiles=[])
 
-    assert "processed=1 qualifying_matches=1 errors=2 remaining=2 attempted=2 retry_needed=1" in caplog.text
+    assert "processed=1 qualifying_matches=1 errors=2 remaining=2 attempted=2 retry_needed=1" in _last_message(log)
 
 
-def test_triage_exception_leaves_notice_pending(monkeypatch, caplog):
+def test_triage_exception_leaves_notice_pending(monkeypatch):
     monkeypatch.setattr(backfill_matches, "match_verified_opportunity", lambda *args, **kwargs: [])
 
     def fail_triage(*args, **kwargs):
@@ -33,7 +44,7 @@ def test_triage_exception_leaves_notice_pending(monkeypatch, caplog):
 
     monkeypatch.setattr(backfill_matches, "triage_verified_opportunity", fail_triage)
 
-    with caplog.at_level(logging.INFO, logger=backfill_matches.log.name):
-        backfill_matches._process_batch([1], limit=1, profiles=[])
+    log = _mock_log(monkeypatch)
+    backfill_matches._process_batch([1], limit=1, profiles=[])
 
-    assert "processed=0 qualifying_matches=0 errors=1 remaining=1 attempted=1 retry_needed=1" in caplog.text
+    assert "processed=0 qualifying_matches=0 errors=1 remaining=1 attempted=1 retry_needed=1" in _last_message(log)
