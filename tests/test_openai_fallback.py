@@ -140,7 +140,38 @@ def test_openai_sdk_structured_schema_and_budget(monkeypatch):
     assert len(budget_calls) == len(callback_calls) == 1
 
 
-def test_gemini_503_uses_opted_in_openai_once_then_circuit_bypasses_sdk(monkeypatch):
+def test_single_gemini_503_retries_before_opening_circuit(monkeypatch):
+    from unittest.mock import Mock
+    from google.genai.errors import APIError
+    from app.intelligence import gemini_client
+    from app.intelligence.gemini_circuit import GeminiProviderCircuit
+
+    monkeypatch.setenv("OPENAI_FALLBACK_ENABLED", "true")
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-key")
+    circuit = GeminiProviderCircuit()
+    monkeypatch.setattr(gemini_client, "PROVIDER_CIRCUIT", circuit)
+    sdk = Mock()
+    sdk.models.generate_content.side_effect = [
+        APIError(503, {"message": "Temporary provider outage"}),
+        SimpleNamespace(parsed={"value": 17}),
+        SimpleNamespace(parsed={"value": 19}),
+    ]
+    sleep = Mock()
+    backup = Mock(side_effect=AssertionError("Backup should not be used"))
+    monkeypatch.setattr(openai_fallback, "generate_structured", backup)
+    client = GeminiClient(
+        GeminiConfig(api_key="fake-key"), client_factory=lambda **_: sdk,
+        max_attempts=3, sleep=sleep, jitter=lambda: 0,
+    )
+    assert client.generate_structured("first notice", CheckSchema).value == 17
+    assert client.generate_structured("second notice", CheckSchema).value == 19
+    sleep.assert_called_once_with(1.0)
+    assert sdk.models.generate_content.call_count == 3
+    assert circuit.unavailable() is None
+    backup.assert_not_called()
+
+
+def test_repeated_gemini_503_uses_openai_then_circuit_bypasses_sdk(monkeypatch):
     from unittest.mock import Mock
     from google.genai.errors import APIError
     from app.intelligence import gemini_client
@@ -154,6 +185,7 @@ def test_gemini_503_uses_opted_in_openai_once_then_circuit_bypasses_sdk(monkeypa
     sdk = Mock()
     sdk.models.generate_content.side_effect = [
         APIError(503, {"message": "Temporary provider outage"}),
+        APIError(503, {"message": "Provider still unavailable"}),
         SimpleNamespace(parsed={"value": 17}),
     ]
     client = GeminiClient(
@@ -167,11 +199,11 @@ def test_gemini_503_uses_opted_in_openai_once_then_circuit_bypasses_sdk(monkeypa
     monkeypatch.setattr(openai_fallback, "generate_structured", fallback)
     assert client.generate_structured("first notice", CheckSchema).value == 11
     assert client.generate_structured("second notice", CheckSchema).value == 11
-    assert sdk.models.generate_content.call_count == 1
+    assert sdk.models.generate_content.call_count == 2
     assert called == ["first notice", "second notice"]
     clock[0] += 301  # Five-minute 503 cooldown has elapsed.
     assert client.generate_structured("third notice", CheckSchema).value == 17
-    assert sdk.models.generate_content.call_count == 2
+    assert sdk.models.generate_content.call_count == 3
     assert circuit.unavailable() is None
 
 
