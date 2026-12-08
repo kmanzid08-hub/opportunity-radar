@@ -52,6 +52,8 @@ jobs:
       ENABLE_INTERNAL_SCHEDULER: "false"
       DAILY_SOURCE_SCAN: 'true'
       HOURLY_SCAN_MODE: 'true'
+      DURABLE_CANDIDATE_QUEUE: 'true'
+      CANDIDATE_BATCH_LIMIT: '12'
       FORCE_JOB_BOARD_SCAN: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[job-board]') && 'true' || 'false' }}
       WEBSITE_SCAN_BATCH_SIZE: '4'
       AI_SHARED_PROVIDER_BUDGETS: 'true'
@@ -104,7 +106,7 @@ jobs:
           fi
 
       - name: Verify conservative classification repairs
-        run: python -m pytest -q tests/test_conservative_ai_normalization.py tests/test_ai_response_recovery_20261206.py tests/test_unverified_bidder_evidence_recovery.py tests/test_nvidia_structured_json_mode.py tests/test_ai_quota_refund.py tests/test_matching_diagnostics.py tests/test_crawler_navigation_and_ai_formats.py
+        run: python -m pytest -q tests/test_conservative_ai_normalization.py tests/test_ai_response_recovery_20261206.py tests/test_unverified_bidder_evidence_recovery.py tests/test_nvidia_structured_json_mode.py tests/test_ai_quota_refund.py tests/test_matching_diagnostics.py tests/test_crawler_navigation_and_ai_formats.py tests/test_durable_candidate_queue.py
 
       - name: Scan and qualify newly discovered opportunities with AI
         id: ingestion
