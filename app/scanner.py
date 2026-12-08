@@ -386,6 +386,14 @@ def get_scanner_name(
 
 
 def run_scanner() -> None:
+    import os
+    if os.getenv("DURABLE_CANDIDATE_QUEUE", "").strip().lower() in {"true", "1", "yes", "on"}:
+        from app.queued_scanner import run_queued_scan
+        return run_queued_scan()
+    return run_legacy_scanner()
+
+
+def run_legacy_scanner() -> None:
     print(
         "Gemini opportunity intelligence: ON "
         "(explicit scanner operation only)"
