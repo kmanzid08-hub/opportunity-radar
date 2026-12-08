@@ -1,0 +1,123 @@
+"""Scheduled discovery and bounded processing, independently recoverable."""
+from __future__ import annotations
+
+import os
+import logging
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+from app import candidate_queue as q
+from app.scanners.company_websites import CompanyWebsiteScanner
+from app.scanners.job_in_rwanda import JobInRwandaScanner
+from app.intelligence.opportunity_pipeline import (
+    OpportunityProcessingStatus, process_opportunity_candidate,
+    link_analysis_to_saved_opportunity,
+)
+from app.intelligence.matching_engine import load_active_company_profiles
+
+log = logging.getLogger(__name__)
+
+
+def enabled(name):
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def discover(profiles):
+    from app.scanner import approve_existing_sources, mark_expired_opportunities
+    approve_existing_sources()
+    mark_expired_opportunities()
+    found = added = errors = 0
+    hour = datetime.now(timezone.utc).astimezone(ZoneInfo("Africa/Kigali")).hour
+    if not enabled("SOURCE_SCAN_RECOVERY_ONLY") and (
+        not enabled("HOURLY_SCAN_MODE") or hour in {8, 9, 10} or enabled("FORCE_JOB_BOARD_SCAN")
+    ):
+        try:
+            for raw in JobInRwandaScanner().iter_opportunities():
+                found += 1
+                added += q.enqueue(raw, profiles)
+        except Exception:
+            errors += 1
+            log.exception("Job-board discovery interrupted; queued notices retained")
+    scanner = CompanyWebsiteScanner()
+    try:
+        for batch in scanner.iter_source_batches():
+            if not batch.crawl_succeeded:
+                errors += 1
+                continue
+            try:
+                for raw in batch.listings:
+                    found += 1
+                    added += q.enqueue(raw, profiles)
+                # Checkpoint only AFTER every candidate has been committed.
+                scanner.acknowledge_source(batch)
+            except Exception:
+                errors += 1
+                log.exception("Candidate persistence interrupted; source not acknowledged")
+    except Exception:
+        errors += 1
+        log.exception("Publisher discovery interrupted")
+    return found, added, errors
+
+
+def process_one(raw):
+    from app.scanner import save_opportunity, refresh_duplicate_opportunity
+    result = process_opportunity_candidate(raw, country_context=raw.country_context)
+    if result.status is OpportunityProcessingStatus.ERROR:
+        return "retry"
+    if result.status in {OpportunityProcessingStatus.REVIEW, OpportunityProcessingStatus.REJECTED}:
+        return "review" if result.status is OpportunityProcessingStatus.REVIEW else "rejected"
+    if result.duplicate_opportunity_id is not None:
+        refresh_duplicate_opportunity(result.duplicate_opportunity_id, raw)
+        return "existing"
+    if result.filtered_opportunity is None:
+        raise RuntimeError("Verified notice missing persistence payload")
+    created = save_opportunity(result.filtered_opportunity)
+    if link_analysis_to_saved_opportunity(result.filtered_opportunity.source_url) is None:
+        raise RuntimeError("Opportunity analysis link not committed")
+    return "new" if created else "existing"
+
+
+def drain():
+    totals = dict(attempted=0, new=0, existing=0, rejected=0, review=0, deferred=0, errors=0)
+    consecutive = 0
+    for _ in range(q.limit()):
+        item = q.claim()
+        if item is None:
+            break
+        key, token, raw, attempts = item
+        totals["attempted"] += 1
+        try:
+            status = process_one(raw)
+        except Exception:
+            q.finish(key, token, error="processing_exception", attempts=attempts)
+            totals["errors"] += 1
+            consecutive += 1
+            log.exception("Candidate processing exception key=%s", key[:12])
+        else:
+            if status == "retry":
+                q.finish(key, token, error="classification_unavailable", attempts=attempts)
+                totals["deferred"] += 1
+                consecutive += 1
+            else:
+                q.finish(key, token)
+                totals[status] += 1
+                consecutive = 0
+        # Circuit breaker across candidates, even if providers disagree.
+        if consecutive >= 3:
+            log.warning("Queue paused after three consecutive processing failures; pending work retained")
+            break
+    return totals
+
+
+def run_queued_scan():
+    q.ensure_queue()
+    profiles = load_active_company_profiles(None)
+    found, added, discovery_errors = discover(profiles)
+    log.info("Queue discovery found=%s enqueued=%s errors=%s", found, added, discovery_errors)
+    totals = drain()
+    log.info("Queue processing %s", totals)
+    log.info("Queue outstanding states=%s", q.counts())
+    # Matching is independently retried by the existing backfill workflow.
+    # Deferred classifications remain explicit; never count them as successes.
+    if discovery_errors or totals["errors"] or totals["deferred"]:
+        raise RuntimeError("Queue scan incomplete: discovery_errors=%s processing=%s; candidates retained" % (discovery_errors, totals))
