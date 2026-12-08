@@ -246,16 +246,20 @@ class GeminiClient:
                 raise
             except Exception as exc:
                 diagnostic = classify_gemini_error(exc)
-                # Avoid repeated 429/503 calls when the opt-in backup can
-                # classify the exact same schema and evidence immediately.
+                # A single transient 503 should not put the whole scan on
+                # fallback for five minutes. Retry it once within the existing
+                # attempt budget; quota errors still fail over immediately.
                 use_backup = backup_available and diagnostic.category in BACKUP_CATEGORIES
+                retry_initial_unavailable = (
+                    diagnostic.category == "MODEL_UNAVAILABLE" and attempt == 1
+                )
                 retrying = (
                     diagnostic.retryable
                     and attempt < self.max_attempts
-                    and not use_backup
+                    and (not use_backup or retry_initial_unavailable)
                 )
                 self._log_attempt_failure(diagnostic, operation, attempt, retrying)
-                if use_backup:
+                if use_backup and not retrying:
                     PROVIDER_CIRCUIT.record_failure(diagnostic)
                 if not retrying:
                     raise GeminiAPIError(
