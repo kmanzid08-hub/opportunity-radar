@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -27,6 +28,8 @@ from app.models import (
     Organization,
 )
 
+
+log = logging.getLogger(__name__)
 
 DEFAULT_MINIMUM_MATCH_SCORE = 70
 MATCH_THRESHOLD_ENV = "COMPANY_MATCH_MINIMUM_SCORE"
@@ -421,24 +424,43 @@ def match_verified_opportunity(
             continue
 
         try:
-            match = generate_match(
-                company_id=profile.company_id,
-                company_profile=profile.profile,
-                opportunity=opportunity,
-            )
+            from app.intelligence.eligibility import individual_only_conflict, applicant_eligibility_statement
+            if individual_only_conflict(opportunity):
+                # Only an explicit, validated individual-only constraint is
+                # sufficient for a deterministic exclusion. No speculative
+                # capability score and no external private-data request.
+                match = CompanyMatch(
+                    company_id=profile.company_id, score=0,
+                    match_strength=MatchStrength.NOT_A_MATCH,
+                    explanation="Technical capability fit has not been assessed.",
+                    strengths=[], potential_gaps=[],
+                    eligibility_concerns=[applicant_eligibility_statement(opportunity)],
+                    recommendation="Review other assignments.",
+                    applicant_eligibility=EvidenceStatus.CONFLICT,
+                )
+            else:
+                match = generate_match(
+                    company_id=profile.company_id,
+                    company_profile=profile.profile,
+                    opportunity=opportunity,
+                )
             if isinstance(match, CompanyMatch):
                 validate_match_eligibility(match, opportunity)
                 match = apply_match_eligibility(match, opportunity)
                 from app.intelligence.gap_evidence import normalize_match_gaps
 
                 match = normalize_match_gaps(match, profile.profile)
-        except Exception:
+        except Exception as exc:
+            diagnostic = getattr(exc, "diagnostic", None)
+            category = getattr(diagnostic, "category", None) or type(exc).__name__
+            log.warning("Company matching deferred opportunity=%s company=%s category=%s",
+                        opportunity_id, profile.company_id, category)
             _persist_match(
                 opportunity_id=opportunity_id,
                 profile=profile,
                 fingerprint=fingerprint,
                 match=None,
-                error_reason="Gemini company matching failed.",
+                error_reason=f"Company matching deferred: {category}",
             )
             outcomes.append(
                 CompanyMatchOutcome(
