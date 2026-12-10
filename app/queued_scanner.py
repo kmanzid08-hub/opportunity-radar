@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import logging
+import time
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -80,8 +81,18 @@ def process_one(raw):
 def drain():
     totals = dict(attempted=0, new=0, existing=0, rejected=0, review=0, deferred=0, errors=0)
     consecutive = 0
-    for _ in range(q.limit()):
-        item = q.claim()
+    # Grow a successful batch in small increments, never past the hard cap.
+    # Existing provider budgets still gate each external API call.
+    hard_cap = q.limit()
+    adaptive = enabled("CANDIDATE_ADAPTIVE_BATCH")
+    target = min(12, hard_cap) if adaptive else hard_cap
+    started = time.monotonic()
+    healthy = 0
+    while totals["attempted"] < target:
+        if adaptive and time.monotonic() - started >= 600:
+            log.info("Queue reached ten-minute processing budget")
+            break
+        item = q.claim(oldest_first=totals["attempted"] % 8 == 7)
         if item is None:
             break
         key, token, raw, attempts = item
@@ -102,6 +113,14 @@ def drain():
                 q.finish(key, token)
                 totals[status] += 1
                 consecutive = 0
+                healthy += 1
+        if adaptive:
+            if consecutive:
+                healthy = 0
+                target = min(target, totals["attempted"] + 3)
+            elif healthy >= 6:
+                target = min(hard_cap, target + 6)
+                healthy = 0
         # Circuit breaker across candidates, even if providers disagree.
         if consecutive >= 3:
             log.warning("Queue paused after three consecutive processing failures; pending work retained")
@@ -112,7 +131,11 @@ def drain():
 def run_queued_scan():
     q.ensure_queue()
     profiles = load_active_company_profiles(None)
-    found, added, discovery_errors = discover(profiles)
+    if enabled("QUEUE_PROCESS_ONLY"):
+        found, added, discovery_errors = 0, 0, 0
+    else:
+        found, added, discovery_errors = discover(profiles)
+    log.info("Queue priorities refreshed=%s", q.reprioritize_pending(profiles))
     log.info("Queue discovery found=%s enqueued=%s errors=%s", found, added, discovery_errors)
     totals = drain()
     log.info("Queue processing %s", totals)
