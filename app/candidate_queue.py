@@ -64,18 +64,58 @@ def key_for(payload):
     return hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-def priority_for(raw, profiles=()):
+def priority_for(raw, profiles=(), today=None):
+    """Ordering only: never assert eligibility or discard a candidate."""
     title = raw.title.casefold()
+    today = today or now().date()
     score = 0
-    if re.search(r"\b(tender|rfp|eoi|consultancy|consultant|procurement|audit|appel d.offres|consultation)\b", title):
-        score += 30
-    if re.search(r"\b(audit|accounting|taxation|tax|financial|advisory|strategy|feasibility|evaluation|consultancy)\b", title):
+    procurement = bool(re.search(r"\b(tender|rfp|eoi|request for proposals?|expression of interest|consultanc(?:y|ies)|procurement|appel d.offres|consultation)\b", title))
+    services = bool(re.search(r"\b(audit|accounting|taxation|tax|financial|advisory|strategy|feasibility|evaluation|consultancy|consulting|assessment|training|research)\b", title))
+    vacancy = bool(re.search(r"\b(officer|manager|assistant|driver|vacancy|recruitment|internship|clerk|receptionist)\b", title))
+    if procurement:
+        score += 35
+    if services:
         score += 25
-    # Profile terms influence order only; never exclude any listing.
+    if procurement and services:
+        score += 20
+    if vacancy and not procurement:
+        score -= 20
+    if raw.deadline:
+        remaining = (raw.deadline - today).days
+        if remaining < 0:
+            score -= 100  # still retained; a crawler date can be wrong
+        elif remaining <= 7:
+            score += 15
+        elif remaining <= 30:
+            score += 8
+    # Each company can contribute at most 15 points, total capped at 20.
+    profile_bonus = 0
     for profile in profiles:
-        terms = profile.profile.get("services", []) + profile.profile.get("capabilities", [])
-        score += min(15, 3 * sum(1 for t in terms if isinstance(t, str) and len(t.strip()) >= 4 and t.casefold().strip() in title))
-    return min(score, 100)
+        data = profile.profile
+        terms = (data.get("services") or []) + (data.get("capabilities") or [])
+        profile_bonus += min(15, 3 * sum(
+            1 for term in terms if isinstance(term, str)
+            and len(term.strip()) >= 4 and term.casefold().strip() in title
+        ))
+    return max(-100, min(100, score + min(20, profile_bonus)))
+
+
+def reprioritize_pending(profiles=()):
+    """Refresh old queued priorities, including deadline urgency, without touching leases."""
+    stamp = now()
+    changed = 0
+    with SessionLocal() as db:
+        # Bound work per invocation; prioritize the oldest pending entries first.
+        rows = list(db.scalars(select(CandidateQueue).where(
+            CandidateQueue.state == "PENDING"
+        ).order_by(CandidateQueue.created_at.asc()).limit(2000).with_for_update(skip_locked=True)))
+        for row in rows:
+            priority = priority_for(unpack(row.payload), profiles, today=stamp.date())
+            if priority != row.priority:
+                row.priority = priority
+                changed += 1
+        db.commit()
+    return changed
 
 
 def enqueue(raw, profiles=()):
@@ -98,20 +138,20 @@ def enqueue(raw, profiles=()):
     return True
 
 
-def claim():
+def claim(*, oldest_first=False):
     stamp = now()
     with SessionLocal() as db:
         ready = or_(
             and_(CandidateQueue.state == "PENDING", CandidateQueue.next_attempt_at <= stamp),
             and_(CandidateQueue.state == "RUNNING", CandidateQueue.lease_until <= stamp),
         )
-        # Row locks ensure independent runners cannot claim the same row.
-        # Age bonus ensures older low-priority notices eventually get processed.
-        older = stamp - timedelta(days=2)
-        from sqlalchemy import case
+        # Select urgent relevant notices first. The worker periodically reserves
+        # a FIFO slot to prevent indefinite starvation of lower priorities.
+        ordering = (CandidateQueue.created_at.asc(), CandidateQueue.key.asc()) if oldest_first else (
+            CandidateQueue.priority.desc(), CandidateQueue.created_at.asc(), CandidateQueue.key.asc()
+        )
         row = db.scalar(select(CandidateQueue).where(ready).order_by(
-            case((CandidateQueue.created_at <= older, 1), else_=0).desc(),
-            CandidateQueue.priority.desc(), CandidateQueue.created_at.asc(),
+            *ordering
         ).limit(1).with_for_update(skip_locked=True))
         if row is None:
             return None
