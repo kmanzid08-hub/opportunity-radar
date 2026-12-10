@@ -6,7 +6,7 @@ never changes source dates or the private pursuit state of any workspace.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import logging
 import os
 
@@ -45,7 +45,8 @@ def main() -> None:
     except ValueError:
         limit = 10
 
-    today = datetime.now(timezone.utc).date()
+    stamp = datetime.now(timezone.utc)
+    today = stamp.date()
     with SessionLocal() as db:
         opportunities = list(
             db.scalars(
@@ -82,20 +83,15 @@ def main() -> None:
                 is not OpportunityProcessingStatus.VERIFIED
             ):
                 continue
-            if all(
-                match_is_current(
-                    existing_matches[(profile.company_id, opportunity.id)],
-                    profile=profile,
-                    analysis=analysis,
-                )
-                for profile in profiles
-                if (profile.company_id, opportunity.id) in existing_matches
-            ) and all(
-                (profile.company_id, opportunity.id) in existing_matches
-                for profile in profiles
-            ):
-                continue
-            todo.append(opportunity.id)
+            needed = []
+            for profile in profiles:
+                record = existing_matches.get((profile.company_id, opportunity.id))
+                if record is not None and match_is_current(record, profile=profile, analysis=analysis):
+                    continue
+                if retry_due(record, stamp):
+                    needed.append(profile)
+            if needed:
+                todo.append((opportunity.id, needed))
 
     log.info(
         "Backfill: %s active companies; %s current shared notices; "
@@ -105,15 +101,29 @@ def main() -> None:
     _process_batch(todo, limit=limit, profiles=profiles)
 
 
-def _process_batch(todo: list[int], *, limit: int, profiles) -> None:
+def retry_due(record, stamp):
+    """Transient failure backoff; a new or stale successful result is due now."""
+    if record is None or not record.error_reason or not record.matched_at:
+        return True
+    last = record.matched_at
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    return stamp - last >= timedelta(minutes=30)
+
+
+def _process_batch(todo: list, *, limit: int, profiles) -> None:
     completed = 0
     matched = 0
     errors = 0
-    attempted_ids = todo[:limit]
-    for opportunity_id in attempted_ids:
+    attempted = 0
+    consecutive = 0
+    for item in todo[:limit]:
+        # Integer input remains supported for existing callers and tests.
+        opportunity_id, selected = item if isinstance(item, tuple) else (item, profiles)
+        attempted += 1
         try:
             outcomes = match_verified_opportunity(
-                opportunity_id, profiles=profiles
+                opportunity_id, profiles=selected
             )
             matched += sum(item.qualifies_for_feed for item in outcomes)
             match_errors = sum(
@@ -122,18 +132,25 @@ def _process_batch(todo: list[int], *, limit: int, profiles) -> None:
             )
             errors += match_errors
             triage_verified_opportunity(
-                opportunity_id, profiles=profiles, matches=outcomes
+                opportunity_id, profiles=selected, matches=outcomes
             )
             if not match_errors:
                 completed += 1
+                consecutive = 0
+            else:
+                consecutive += 1
         except Exception:
             errors += 1
+            consecutive += 1
             log.exception("Backfill failed for opportunity_id=%s", opportunity_id)
+        if consecutive >= 2:
+            log.warning("Matching paused after two consecutive unsuccessful opportunities; remaining work retained")
+            break
     log.info(
         "Backfill complete: processed=%s qualifying_matches=%s errors=%s "
         "remaining=%s attempted=%s retry_needed=%s",
         completed, matched, errors, len(todo) - completed,
-        len(attempted_ids), len(attempted_ids) - completed,
+        attempted, attempted - completed,
     )
 
 
