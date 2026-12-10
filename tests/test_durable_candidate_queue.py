@@ -81,3 +81,52 @@ def test_batch_is_bounded(monkeypatch):
     result = worker.drain()
     assert result["attempted"] == 2
     assert q.counts() == {"PENDING": 4, "DONE": 2}
+
+
+def test_urgent_tender_precedes_expired_notice_and_vacancy(monkeypatch):
+    setup_queue(monkeypatch)
+    stamp = q.now()
+    urgent = candidate("Request for proposals for financial audit", "https://example.org/urgent")
+    urgent.deadline = stamp.date() + timedelta(days=3)
+    expired = candidate("Request for proposals for financial audit", "https://example.org/expired")
+    expired.deadline = stamp.date() - timedelta(days=1)
+    vacancy = candidate("Finance Officer", "https://example.org/vacancy")
+    vacancy.deadline = stamp.date() + timedelta(days=3)
+    for raw in (expired, vacancy, urgent):
+        assert q.enqueue(raw)
+    assert q.claim()[2].source_url == urgent.source_url
+
+
+def test_fifo_slot_prevents_starvation(monkeypatch):
+    setup_queue(monkeypatch)
+    stamp = q.now()
+    monkeypatch.setattr(q, "now", lambda: stamp)
+    q.enqueue(candidate("Driver vacancy", "https://example.org/old"))
+    monkeypatch.setattr(q, "now", lambda: stamp + timedelta(seconds=1))
+    q.enqueue(candidate("Request for proposals for financial audit", "https://example.org/new"))
+    assert q.claim(oldest_first=True)[2].source_url.endswith("/old")
+
+
+def test_adaptive_batch_expands_when_healthy(monkeypatch):
+    setup_queue(monkeypatch)
+    monkeypatch.setenv("CANDIDATE_ADAPTIVE_BATCH", "true")
+    monkeypatch.setattr(q, "limit", lambda: 24)
+    for i in range(30):
+        q.enqueue(candidate(url=f"https://example.org/{i}"))
+    monkeypatch.setattr(worker, "process_one", lambda raw: "rejected")
+    result = worker.drain()
+    assert result["attempted"] == 24
+    assert q.counts() == {"PENDING": 6, "DONE": 24}
+
+
+def test_adaptive_batch_still_pauses_on_failures(monkeypatch):
+    setup_queue(monkeypatch)
+    monkeypatch.setenv("CANDIDATE_ADAPTIVE_BATCH", "true")
+    monkeypatch.setattr(q, "limit", lambda: 48)
+    for i in range(10):
+        q.enqueue(candidate(url=f"https://example.org/{i}"))
+    monkeypatch.setattr(worker, "process_one", lambda raw: "retry")
+    result = worker.drain()
+    assert result["attempted"] == 3
+    assert result["deferred"] == 3
+    assert q.counts() == {"PENDING": 10}
