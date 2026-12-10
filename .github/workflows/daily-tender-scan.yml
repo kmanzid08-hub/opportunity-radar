@@ -53,7 +53,9 @@ jobs:
       DAILY_SOURCE_SCAN: 'true'
       HOURLY_SCAN_MODE: 'true'
       DURABLE_CANDIDATE_QUEUE: 'true'
-      CANDIDATE_BATCH_LIMIT: '12'
+      CANDIDATE_BATCH_LIMIT: '48'
+      CANDIDATE_ADAPTIVE_BATCH: 'true'
+      QUEUE_PROCESS_ONLY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[queue-only]') && 'true' || 'false' }}
       FORCE_JOB_BOARD_SCAN: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[job-board]') && 'true' || 'false' }}
       WEBSITE_SCAN_BATCH_SIZE: '4'
       AI_SHARED_PROVIDER_BUDGETS: 'true'
