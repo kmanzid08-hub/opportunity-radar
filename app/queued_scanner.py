@@ -4,10 +4,12 @@ from __future__ import annotations
 import os
 import logging
 import time
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from app import candidate_queue as q
+from app.candidate_prescreen import clear_employment_reason
 from app.scanners.company_websites import CompanyWebsiteScanner
 from app.scanners.job_in_rwanda import JobInRwandaScanner
 from app.intelligence.opportunity_pipeline import (
@@ -28,14 +30,21 @@ def discover(profiles):
     approve_existing_sources()
     mark_expired_opportunities()
     found = added = errors = 0
-    hour = datetime.now(timezone.utc).astimezone(ZoneInfo("Africa/Kigali")).hour
+    local = datetime.now(timezone.utc).astimezone(ZoneInfo("Africa/Kigali"))
     if not enabled("SOURCE_SCAN_RECOVERY_ONLY") and (
-        not enabled("HOURLY_SCAN_MODE") or hour in {8, 9, 10} or enabled("FORCE_JOB_BOARD_SCAN")
+        not enabled("HOURLY_SCAN_MODE") or enabled("FORCE_JOB_BOARD_SCAN") or q.job_board_due()
     ):
         try:
-            for raw in JobInRwandaScanner().iter_opportunities():
+            # Keep full tender and consultancy coverage. A shorter general
+            # listing scan most days avoids excessive employment traffic.
+            # Sunday and explicit full-scan requests restore broad coverage.
+            broad = local.weekday() == 6 or enabled("FORCE_FULL_JOB_BOARD_SCAN")
+            pages = 2 if enabled("BUSINESS_PRESCREEN") and not broad else None
+            scanner = JobInRwandaScanner(strict_sections=True, general_pages=pages)
+            for raw in scanner.iter_opportunities():
                 found += 1
                 added += q.enqueue(raw, profiles)
+            q.complete_job_board()
         except Exception:
             errors += 1
             log.exception("Job-board discovery interrupted; queued notices retained")
@@ -79,8 +88,9 @@ def process_one(raw):
 
 
 def drain():
-    totals = dict(attempted=0, new=0, existing=0, rejected=0, review=0, deferred=0, errors=0)
+    totals = dict(attempted=0, new=0, existing=0, rejected=0, review=0, screened=0, deferred=0, errors=0)
     consecutive = 0
+    by_source = defaultdict(Counter)
     # Grow a successful batch in small increments, never past the hard cap.
     # Existing provider budgets still gate each external API call.
     hard_cap = q.limit()
@@ -97,21 +107,32 @@ def drain():
             break
         key, token, raw, attempts = item
         totals["attempted"] += 1
+        source_totals = by_source[raw.source_name]
+        source_totals["attempted"] += 1
         try:
-            status = process_one(raw)
+            # Keep a deterministic audit sample in the ordinary AI path.
+            # This is a business-only pipeline, not an employment service.
+            reason = clear_employment_reason(raw) if enabled("BUSINESS_PRESCREEN") else None
+            if reason and int(key[:8], 16) % 10 != 0:
+                status = "screened"
+            else:
+                status = process_one(raw)
         except Exception:
             q.finish(key, token, error="processing_exception", attempts=attempts)
             totals["errors"] += 1
+            source_totals["errors"] += 1
             consecutive += 1
             log.exception("Candidate processing exception key=%s", key[:12])
         else:
             if status == "retry":
                 q.finish(key, token, error="classification_unavailable", attempts=attempts)
                 totals["deferred"] += 1
+                source_totals["deferred"] += 1
                 consecutive += 1
             else:
-                q.finish(key, token)
+                q.finish(key, token, screened=(status == "screened"))
                 totals[status] += 1
+                source_totals[status] += 1
                 consecutive = 0
                 healthy += 1
         if adaptive:
@@ -125,6 +146,8 @@ def drain():
         if consecutive >= 3:
             log.warning("Queue paused after three consecutive processing failures; pending work retained")
             break
+    for source_name, summary in sorted(by_source.items()):
+        log.info("Queue source yield source=%s outcomes=%s", source_name, dict(summary))
     return totals
 
 

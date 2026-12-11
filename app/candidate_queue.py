@@ -34,12 +34,46 @@ class CandidateQueue(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class ScanCheckpoint(Base):
+    __tablename__ = "public_scan_checkpoints"
+    name: Mapped[str] = mapped_column(String(100), primary_key=True)
+    completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+def job_board_due(stamp=None):
+    """Catch up on the first suitable daily scan, not a fragile hour window."""
+    from zoneinfo import ZoneInfo
+    stamp = stamp or now()
+    local = stamp.astimezone(ZoneInfo("Africa/Kigali"))
+    with SessionLocal() as db:
+        row = db.get(ScanCheckpoint, "job-in-rwanda")
+        if row is None:
+            return True
+        last = row.completed_at
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    if last.astimezone(ZoneInfo("Africa/Kigali")).date() == local.date():
+        return False
+    return local.hour >= 6 or stamp - last >= timedelta(hours=24)
+
+
+def complete_job_board(stamp=None):
+    with SessionLocal() as db:
+        row = db.get(ScanCheckpoint, "job-in-rwanda")
+        if row is None:
+            db.add(ScanCheckpoint(name="job-in-rwanda", completed_at=stamp or now()))
+        else:
+            row.completed_at = stamp or now()
+        db.commit()
+
+
 def now():
     return datetime.now(timezone.utc)
 
 
 def ensure_queue():
     CandidateQueue.__table__.create(bind=engine, checkfirst=True)
+    ScanCheckpoint.__table__.create(bind=engine, checkfirst=True)
 
 
 def pack(raw):
@@ -165,14 +199,14 @@ def claim(*, oldest_first=False):
         return result
 
 
-def finish(key, token, *, error=None, attempts=1):
+def finish(key, token, *, error=None, attempts=1, screened=False):
     stamp = now()
     values = dict(lease_token=None, lease_until=None, last_error=error)
     if error:
         # Preserve all failures indefinitely; repeated failures become less frequent.
         values.update(state="PENDING", next_attempt_at=stamp + timedelta(minutes=min(1440, 15 * 2 ** min(attempts-1, 7))))
     else:
-        values.update(state="DONE", completed_at=stamp)
+        values.update(state="SCREENED" if screened else "DONE", completed_at=stamp)
     with SessionLocal() as db:
         result = db.execute(update(CandidateQueue).where(
             CandidateQueue.key == key, CandidateQueue.lease_token == token,

@@ -675,7 +675,15 @@ class CompanyWebsiteScanner(BaseScanner):
             if not due_source_ids:
                 return []
 
-            sources = db.scalars(
+            limit = (
+                min(self.MAX_SOURCES_PER_SCAN, 50)
+                if recovery_only else (
+                    max(1, min(50, int(os.getenv("WEBSITE_SCAN_BATCH_SIZE", "16"))))
+                    if os.getenv("HOURLY_SCAN_MODE", "").lower() in {"true", "1", "yes"}
+                    else self.MAX_SOURCES_PER_SCAN
+                )
+            )
+            statement = (
                 select(
                     Source
                 )
@@ -709,19 +717,11 @@ class CompanyWebsiteScanner(BaseScanner):
                     Source.confidence_score.desc(),
                     Source.organisation_name.asc(),
                 )
-                .limit(
-                    min(self.MAX_SOURCES_PER_SCAN, 50)
-                    if recovery_only else (
-                        max(1, min(50, int(os.getenv("WEBSITE_SCAN_BATCH_SIZE", "16"))))
-                        if os.getenv("HOURLY_SCAN_MODE", "").lower() in {"true", "1", "yes"}
-                        else self.MAX_SOURCES_PER_SCAN
-                    )
-                )
-            ).all()
-
-            return list(
-                sources
             )
+            if not recovery_only and os.getenv("BUSINESS_PRESCREEN", "").strip().lower() in {"1", "true", "yes", "on"}:
+                from app.candidate_prescreen import business_source_order
+                return business_source_order(list(db.scalars(statement).all()), limit)
+            return list(db.scalars(statement.limit(limit)).all())
 
     def _source_is_due(
         self,

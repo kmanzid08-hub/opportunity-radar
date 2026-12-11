@@ -153,7 +153,9 @@ class JobInRwandaScanner(BaseScanner):
         "client",
     )
 
-    def __init__(self) -> None:
+    def __init__(self, *, strict_sections: bool = False, general_pages: int | None = None) -> None:
+        self.strict_sections = strict_sections
+        self.general_pages = general_pages
         self.session = requests.Session()
 
         self.session.headers.update(
@@ -258,7 +260,10 @@ class JobInRwandaScanner(BaseScanner):
         """
         discovered: dict[str, dict[str, str]] = {}
 
-        for page_number in range(self.MAX_PAGES_PER_SECTION):
+        page_limit = self.MAX_PAGES_PER_SECTION
+        if section_url.rstrip("/").endswith("/jobs/all") and self.general_pages is not None:
+            page_limit = min(page_limit, max(1, self.general_pages))
+        for page_number in range(page_limit):
             page_url = self._build_page_url(
                 section_url=section_url,
                 page_number=page_number,
@@ -268,6 +273,8 @@ class JobInRwandaScanner(BaseScanner):
                 soup = self._get_soup(page_url)
             except requests.RequestException as exc:
                 print(f"    Could not load {page_url}: {exc}")
+                if self.strict_sections:
+                    raise
                 break
 
             page_results = self._extract_listing_links(soup)
