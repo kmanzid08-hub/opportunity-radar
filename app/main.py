@@ -825,7 +825,7 @@ def opportunity_sort_key(
     return (
         PRIORITY_ORDER.get(triage.priority.value, 3) if triage else 3,
         strength_order.get(getattr(opportunity, "display_match_strength", "") or "", 5),
-        -score,
+        -(score + getattr(opportunity, "feedback_ranking_adjustment", 0)),
         deadline,
         -discovered.timestamp(),
         opportunity.id,
@@ -893,6 +893,8 @@ def apply_stored_opportunity_analysis(
     analysis: OpportunityAnalysis | None,
 ) -> Opportunity:
     """Attach concise stored intelligence without triggering analysis."""
+    from app.quality_audit import missing_evidence
+    setattr(opportunity, "ai_missing_evidence", missing_evidence(analysis))
     setattr(opportunity, "ai_title", analysis.title if analysis else None)
     from app.intelligence.eligibility import applicant_eligibility_statement, applicant_eligibility_state
 
@@ -1410,6 +1412,13 @@ def home(
             if selected_country in {value.casefold() for value in getattr(opportunity, "ai_delivery_countries", [])}
         ]
 
+    from app.feedback import workspace_feedback_weights, ranking_adjustment
+    with SessionLocal() as db:
+        feedback_weights = workspace_feedback_weights(db)
+    if principal.get() is not None:
+        for opportunity in candidate_opportunities:
+            setattr(opportunity, "feedback_ranking_adjustment",
+                    ranking_adjustment(feedback_weights, opportunity.category, opportunity.status))
     candidate_opportunities.sort(
         key=opportunity_sort_key
     )
