@@ -29,14 +29,21 @@ def discover(profiles):
     approve_existing_sources()
     mark_expired_opportunities()
     found = added = errors = 0
-    hour = datetime.now(timezone.utc).astimezone(ZoneInfo("Africa/Kigali")).hour
+    local = datetime.now(timezone.utc).astimezone(ZoneInfo("Africa/Kigali"))
     if not enabled("SOURCE_SCAN_RECOVERY_ONLY") and (
-        not enabled("HOURLY_SCAN_MODE") or hour in {8, 9, 10} or enabled("FORCE_JOB_BOARD_SCAN")
+        not enabled("HOURLY_SCAN_MODE") or enabled("FORCE_JOB_BOARD_SCAN") or q.job_board_due()
     ):
         try:
-            for raw in JobInRwandaScanner().iter_opportunities():
+            # Keep full tender and consultancy coverage. A shorter general
+            # listing scan most days avoids excessive employment traffic.
+            # Sunday and explicit full-scan requests restore broad coverage.
+            broad = local.weekday() == 6 or enabled("FORCE_FULL_JOB_BOARD_SCAN")
+            pages = 2 if enabled("BUSINESS_PRESCREEN") and not broad else None
+            scanner = JobInRwandaScanner(strict_sections=True, general_pages=pages)
+            for raw in scanner.iter_opportunities():
                 found += 1
                 added += q.enqueue(raw, profiles)
+            q.complete_job_board()
         except Exception:
             errors += 1
             log.exception("Job-board discovery interrupted; queued notices retained")
