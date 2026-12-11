@@ -6,6 +6,13 @@ on:
     # Run after daily source discovery; also support an explicit post-discovery scan.
     - cron: "7 * * * *"
       timezone: "Africa/Kigali"
+    # Staggered recovery trigger if GitHub drops or delays the primary cron.
+    - cron: "37 * * * *"
+      timezone: "Africa/Kigali"
+  workflow_run:
+    workflows: ["Website discovery"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
   # Tagged releases scan newly discovered sources using cached OCR and match both active companies.
   # Ordinary code pushes do not start extra production scans.
@@ -21,9 +28,63 @@ concurrency:
   group: opportunity-radar-${{ github.workflow }}
   cancel-in-progress: false
 
+permissions:
+  contents: read
+  actions: read
+
 jobs:
+  gate:
+    if: ${{ (github.event_name != 'push' || contains(github.event.head_commit.message, '[run-scan]')) && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      should_run: ${{ steps.decide.outputs.should_run }}
+    steps:
+      - name: Avoid duplicate recovery scans
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECOVERY_TRIGGER: ${{ github.event_name == 'workflow_run' || (github.event_name == 'schedule' && github.event.schedule == '37 * * * *') }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request
+          from datetime import datetime, timezone, timedelta
+          should_run = True
+          if os.environ.get("RECOVERY_TRIGGER") == "true":
+              base = os.environ["GITHUB_API_URL"] + "/repos/" + os.environ["GITHUB_REPOSITORY"] + "/actions"
+              headers = {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"}
+              def fetch(path):
+                  with urllib.request.urlopen(urllib.request.Request(base + path, headers=headers), timeout=15) as response:
+                      return json.load(response)
+              try:
+                  cutoff = datetime.now(timezone.utc) - timedelta(minutes=45)
+                  runs = fetch("/workflows/daily-tender-scan.yml/runs?status=success&per_page=15")["workflow_runs"]
+                  for run in runs:
+                      if str(run["id"]) == os.environ["GITHUB_RUN_ID"]:
+                          continue
+                      updated = datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00"))
+                      if updated < cutoff:
+                          continue
+                      jobs = fetch("/runs/" + str(run["id"]) + "/jobs?per_page=50")["jobs"]
+                      for job in jobs:
+                          if job["name"] == "scan" and job["conclusion"] == "success" and job.get("completed_at"):
+                              completed = datetime.fromisoformat(job["completed_at"].replace("Z", "+00:00"))
+                              if completed >= cutoff:
+                                  should_run = False
+                                  break
+                      if not should_run:
+                          break
+              except Exception as exc:
+                  print("Recovery gate could not check prior runs; allowing bounded recovery:", type(exc).__name__)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write("should_run=" + str(should_run).lower() + "\n")
+          print("Scan required:", should_run)
+          PY
+
   scan:
-    if: github.event_name != 'push' || contains(github.event.head_commit.message, '[run-scan]')
+    needs: gate
+    if: needs.gate.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
@@ -53,6 +114,7 @@ jobs:
       DAILY_SOURCE_SCAN: 'true'
       HOURLY_SCAN_MODE: 'true'
       DURABLE_CANDIDATE_QUEUE: 'true'
+      BUSINESS_PRESCREEN: 'true'
       CANDIDATE_BATCH_LIMIT: '48'
       CANDIDATE_ADAPTIVE_BATCH: 'true'
       QUEUE_PROCESS_ONLY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[queue-only]') && 'true' || 'false' }}
@@ -108,7 +170,7 @@ jobs:
           fi
 
       - name: Verify conservative classification repairs
-        run: python -m pytest -q tests/test_conservative_ai_normalization.py tests/test_ai_response_recovery_20261206.py tests/test_unverified_bidder_evidence_recovery.py tests/test_nvidia_structured_json_mode.py tests/test_ai_quota_refund.py tests/test_matching_diagnostics.py tests/test_crawler_navigation_and_ai_formats.py tests/test_durable_candidate_queue.py tests/test_company_matching_recovery.py
+        run: python -m pytest -q tests/test_conservative_ai_normalization.py tests/test_ai_response_recovery_20261206.py tests/test_unverified_bidder_evidence_recovery.py tests/test_nvidia_structured_json_mode.py tests/test_ai_quota_refund.py tests/test_matching_diagnostics.py tests/test_crawler_navigation_and_ai_formats.py tests/test_durable_candidate_queue.py tests/test_company_matching_recovery.py tests/test_business_source_yield.py
 
       - name: Scan and qualify newly discovered opportunities with AI
         id: ingestion
