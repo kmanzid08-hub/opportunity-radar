@@ -1,6 +1,7 @@
 """Read-only quality review of retained public candidate evidence."""
 from datetime import date, datetime, timezone
 import logging
+from urllib.parse import urlsplit, urlunsplit
 
 from sqlalchemy import select
 from app import candidate_queue as q
@@ -46,7 +47,7 @@ def run_rejection_audit(limit=3):
             if len(entries) >= limit:
                 break
             marker = "quality-audit:" + candidate.key
-            if db.get(q.ScanCheckpoint, marker):
+            if db.get(q.ScanCheckpoint, marker) or db.get(q.ScanCheckpoint, "quality-miss:" + candidate.key):
                 continue
             raw = q.unpack(candidate.payload)
             if raw.deadline and raw.deadline < today:
@@ -81,11 +82,15 @@ def run_rejection_audit(limit=3):
             # and analysis remain unchanged. Public URL is available for review.
             with q.SessionLocal() as db:
                 db.add(q.ScanCheckpoint(name=marker, completed_at=q.now()))
+                if new == "VERIFIED":
+                    db.add(q.ScanCheckpoint(name=marker.replace("quality-audit:", "quality-miss:", 1), completed_at=q.now()))
                 db.commit()
             completed += 1
             if new == "VERIFIED":
                 disagreement += 1
-                log.warning("Rejection audit potential missed notice old=%s new=%s key=%s", old, new, marker)
+                parts = urlsplit(raw.source_url)
+                safe_url = urlunsplit((parts.scheme, parts.hostname or "", parts.path, "", ""))
+                log.warning("Rejection audit potential missed notice old=%s new=%s key=%s url=%s", old, new, marker, safe_url)
             else:
                 log.info("Rejection audit old=%s new=%s key=%s", old, new, marker)
         except Exception as exc:
@@ -93,3 +98,9 @@ def run_rejection_audit(limit=3):
             log.warning("Rejection audit deferred type=%s", type(exc).__name__)
     log.info("Rejection audit reviewed=%s potential_misses=%s unavailable=%s", completed, disagreement, failures)
     return completed, disagreement, failures
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    q.ensure_queue()
+    run_rejection_audit(limit=3)
