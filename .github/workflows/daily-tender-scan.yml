@@ -115,6 +115,8 @@ jobs:
       HOURLY_SCAN_MODE: 'true'
       DURABLE_CANDIDATE_QUEUE: 'true'
       BUSINESS_PRESCREEN: 'true'
+      DIRECT_TENDER_DISCOVERY: 'true'
+      SOURCE_YIELD_RANKING: 'true'
       CANDIDATE_BATCH_LIMIT: '48'
       CANDIDATE_ADAPTIVE_BATCH: 'true'
       QUEUE_PROCESS_ONLY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[queue-only]') && 'true' || 'false' }}
@@ -170,7 +172,7 @@ jobs:
           fi
 
       - name: Verify conservative classification repairs
-        run: python -m pytest -q tests/test_conservative_ai_normalization.py tests/test_ai_response_recovery_20261206.py tests/test_unverified_bidder_evidence_recovery.py tests/test_nvidia_structured_json_mode.py tests/test_ai_quota_refund.py tests/test_matching_diagnostics.py tests/test_crawler_navigation_and_ai_formats.py tests/test_durable_candidate_queue.py tests/test_company_matching_recovery.py tests/test_business_source_yield.py
+        run: python -m pytest -q tests/test_conservative_ai_normalization.py tests/test_ai_response_recovery_20261206.py tests/test_unverified_bidder_evidence_recovery.py tests/test_nvidia_structured_json_mode.py tests/test_ai_quota_refund.py tests/test_matching_diagnostics.py tests/test_crawler_navigation_and_ai_formats.py tests/test_durable_candidate_queue.py tests/test_company_matching_recovery.py tests/test_business_source_yield.py tests/test_opportunity_quality.py
 
       - name: Scan and qualify newly discovered opportunities with AI
         id: ingestion
@@ -183,3 +185,7 @@ jobs:
       - name: Audit current company matching decisions
         if: ${{ success() || steps.ingestion.outcome == 'failure' }}
         run: python -m app.match_audit
+
+      - name: Audit retained rejected and screened notices
+        if: ${{ success() || steps.ingestion.outcome == 'failure' }}
+        run: python -m app.quality_audit
