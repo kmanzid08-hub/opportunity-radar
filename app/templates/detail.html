@@ -97,6 +97,27 @@
                     {% else %}<p>Select an active company to analyze readiness.</p>{% endif %}
                 </section>
 
+                <section class="detail-section" aria-labelledby="evidence-completeness">
+                    <h2 id="evidence-completeness">Tender evidence to confirm</h2>
+                    <p class="quiet">Missing information is not proof that the requirement does not exist. Consult the original notice and attachments before bidding.</p>
+                    {% if opportunity.ai_missing_evidence %}
+                    <ul>{% for item in opportunity.ai_missing_evidence %}<li>{{ item }}</li>{% endfor %}</ul>
+                    {% else %}<p>All listed evidence categories are represented in the stored analysis; verify their accuracy against the original notice.</p>{% endif %}
+                </section>
+                <section class="detail-section">
+                    <h2>Opportunity feedback</h2>
+                    <p class="quiet">Your workspace's feedback helps order future recommendations. It does not change qualification or eligibility.</p>
+                    <form action="/opportunities/{{ opportunity.id }}/status" method="post"><input type="hidden" name="csrf_token" value="{{ request.state.csrf }}">
+                        <label for="feedback-status">Your assessment</label>
+                        <select id="feedback-status" name="status">
+                            {% for value in ['New', 'Interested', 'Not relevant', 'Not eligible', 'Already aware', 'Preparing proposal', 'Applied'] %}
+                            <option value="{{ value }}"{% if opportunity.status == value %} selected{% endif %}>{{ value }}</option>
+                            {% endfor %}
+                        </select>
+                        <button class="button secondary" type="submit">Save feedback</button>
+                    </form>
+                </section>
+
                 <section class="detail-section" aria-labelledby="why-match">
                     <p class="eyebrow">Decision support</p>
                     <h2 id="why-match">Why this matches</h2>

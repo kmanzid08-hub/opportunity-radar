@@ -26,7 +26,11 @@ OPPORTUNITY_STATUSES: tuple[str, ...] = (
     "New",
     "Seen",
     "Interested",
+    "Preparing proposal",
     "Applied",
+    "Already aware",
+    "Not relevant",
+    "Not eligible",
     "Rejected",
     "Expired",
 )
