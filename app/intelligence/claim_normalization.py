@@ -16,6 +16,18 @@ def normalize_opportunity_claims(data: Any, schema_name: str) -> Any:
     if schema_name != "OpportunityAnalysis" or not isinstance(data, dict):
         return data
     data = dict(data)
+    # JSON dialect metadata is not an opportunity claim. Strip only known
+    # schema URI values, not arbitrary extra keys or nested substantive fields.
+    dialects = {
+        "https://json-schema.org/draft/2020-12/schema",
+        "https://json-schema.org/draft/2019-09/schema",
+        "http://json-schema.org/draft-07/schema#",
+        "https://json-schema.org/draft-07/schema#",
+        "http://json-schema.org/draft-04/schema#",
+    }
+    if isinstance(data.get("$schema"), str) and data["$schema"] in dialects:
+        data.pop("$schema")
+        logger.info("AI response normalized field=$schema reason=json_dialect_metadata")
     # Normalize representation only. Never split or infer substantive claims.
     # The documented decision field remains authoritative.
     if "decision" in data and "decision_verb" in data:
