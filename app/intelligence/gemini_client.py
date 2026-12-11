@@ -351,6 +351,7 @@ class GeminiClient:
         # both configured community providers BEFORE calling Gemini. A depleted
         # free-tier request falls through without network or data loss.
         from app.intelligence import free_api_fallback
+        public_attempt_finished = None
         if response_schema.__name__ in {"SourceAnalysis", "OpportunityAnalysis"}:
             if free_api_fallback.any_enabled():
                 try:
@@ -362,7 +363,7 @@ class GeminiClient:
                 except free_api_fallback.FreeAPIError:
                     # Gemini then handles unsupported/over-budget evidence;
                     # OpenAI remains the last resort on provider outages.
-                    pass
+                    public_attempt_finished = time.monotonic()
         operation = {
             "SourceAnalysis": "source analysis",
             "OpportunityAnalysis": "opportunity analysis",
@@ -390,7 +391,13 @@ class GeminiClient:
             if exc.diagnostic is not None and exc.diagnostic.category in BACKUP_CATEGORIES:
                 from app.intelligence import free_api_fallback, openai_fallback
 
-                if free_api_fallback.any_enabled():
+                # Do not immediately repeat both community requests for
+                # the identical input. A retry is useful once a quota window
+                # has elapsed; private workflows keep the existing gate.
+                if free_api_fallback.any_enabled() and (
+                    public_attempt_finished is None
+                    or time.monotonic() - public_attempt_finished >= 60
+                ):
                     try:
                         return free_api_fallback.generate_structured(
                             prompt,
