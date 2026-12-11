@@ -107,7 +107,7 @@
                 <section class="detail-section">
                     <h2>Opportunity feedback</h2>
                     <p class="quiet">Your workspace's feedback helps order future recommendations. It does not change qualification or eligibility.</p>
-                    <form action="/opportunities/{{ opportunity.id }}/status" method="post">
+                    <form action="/opportunities/{{ opportunity.id }}/status" method="post"><input type="hidden" name="csrf_token" value="{{ request.state.csrf }}">
                         <label for="feedback-status">Your assessment</label>
                         <select id="feedback-status" name="status">
                             {% for value in ['New', 'Interested', 'Not relevant', 'Not eligible', 'Already aware', 'Preparing proposal', 'Applied'] %}
