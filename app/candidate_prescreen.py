@@ -45,3 +45,23 @@ def clear_employment_reason(raw: RawOpportunity) -> str | None:
     if sum(bool(pattern.search(body)) for pattern in _EMPLOYMENT_EVIDENCE) < 2:
         return None
     return "explicit_employment_advertisement"
+
+
+def business_source_order(sources, limit):
+    """Reserve half of due-source slots for procurement-specific monitors.
+    The remaining slots preserve the original least-recently-scanned order.
+    Never disable career or general publishers; they may carry tenders.
+    """
+    from urllib.parse import urlparse
+    focused = []
+    for source in sources:
+        path = urlparse(source.monitor_url or "").path.casefold()
+        source_type = (source.source_type or "").casefold()
+        if source_type == "procurement portal" or re.search(
+            r"(?:tender|procurement|consultanc|bidding|supplier|rfp|rfq|expression.of.interest|appel.d.offres|/bids?\b)", path
+        ):
+            focused.append(source)
+    reserved = focused[:limit // 2]
+    selected_ids = {source.id for source in reserved}
+    remaining = [source for source in sources if source.id not in selected_ids]
+    return reserved + remaining[:max(0, limit - len(reserved))]
