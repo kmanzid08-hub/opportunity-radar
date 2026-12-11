@@ -48,6 +48,16 @@ def discover(profiles):
         except Exception:
             errors += 1
             log.exception("Job-board discovery interrupted; queued notices retained")
+    if enabled("DIRECT_TENDER_DISCOVERY") and not enabled("SOURCE_SCAN_RECOVERY_ONLY"):
+        from app.direct_tender_discovery import discover as discover_direct
+        try:
+            direct_found, direct_added, direct_errors = discover_direct(profiles)
+            found += direct_found
+            added += direct_added
+            errors += direct_errors
+        except Exception:
+            errors += 1
+            log.exception("Direct tender discovery interrupted; existing queue retained")
     scanner = CompanyWebsiteScanner()
     try:
         for batch in scanner.iter_source_batches():
