@@ -93,8 +93,8 @@ def analyze_opportunity(
     analysis_date = as_of_date or date.today()
     # Remove formatting-only whitespace before the existing evidence cap.
     # Keep text order, paragraph boundaries, URLs and every substantive word.
-    normalized_page = re.sub(r"[ \\t]+", " ", page_content.replace("\\r\\n", "\\n").replace("\\r", "\\n"))
-    normalized_page = re.sub(r"\\n{3,}", "\\n\\n", normalized_page).strip()
+    normalized_page = re.sub(r"[ \t]+", " ", page_content.replace("\r\n", "\n").replace("\r", "\n"))
+    normalized_page = re.sub(r"\n{3,}", "\n\n", normalized_page).strip()
     supplied_page = _bounded_page_content(normalized_page)
     observed = list(dict.fromkeys(outgoing_links or []))
     prompt = dedent(
