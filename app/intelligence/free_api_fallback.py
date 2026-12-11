@@ -326,13 +326,38 @@ def _reserve_usage(prompt: str, system: str, schema_text: str, max_tokens: int) 
     return ceil((len(prompt) + len(system) + len(schema_text)) / 3) + max_tokens
 
 
+def _compact_schema(schema: type[BaseModel]) -> dict[str, Any]:
+    """Remove descriptive JSON Schema annotations, not validation constraints.
+
+    Property names, enum values, required fields, references, descriptions and
+    additionalProperties remain unchanged. Defaults are applied by Pydantic.
+    """
+    def visit(node):
+        if not isinstance(node, dict):
+            return node
+        result = {}
+        for key, value in node.items():
+            if key in {"title", "default", "examples", "$comment"}:
+                continue
+            if key in {"properties", "$defs", "patternProperties"} and isinstance(value, dict):
+                result[key] = {name: visit(child) for name, child in value.items()}
+            elif key in {"items", "additionalProperties", "not", "if", "then", "else", "contains", "propertyNames"} and isinstance(value, dict):
+                result[key] = visit(value)
+            elif key in {"anyOf", "oneOf", "allOf", "prefixItems"} and isinstance(value, list):
+                result[key] = [visit(child) for child in value]
+            else:
+                result[key] = value
+        return result
+    return visit(schema.model_json_schema())
+
+
 def _schema_response_format(schema: type[BaseModel]) -> dict[str, Any]:
     return {
         "type": "json_schema",
         "json_schema": {
             "name": schema.__name__,
             "strict": False,
-            "schema": schema.model_json_schema(),
+            "schema": _compact_schema(schema),
         },
     }
 
@@ -346,7 +371,7 @@ def _attempt(
     before_attempt: Callable[[], None] | None,
 ) -> ResponseModel | str:
     schema_text = (
-        json.dumps(response_schema.model_json_schema(), ensure_ascii=False)
+        json.dumps(_compact_schema(response_schema), ensure_ascii=False, separators=(",", ":"))
         if response_schema is not None else ""
     )
     # A moderately larger NVIDIA allowance avoids truncating detailed tenders.
@@ -356,6 +381,9 @@ def _attempt(
         prompt, system_instruction, schema_text, completion_allowance
     )
     budget = _get_budget(config)
+    if estimated_tokens > config.tpm or estimated_tokens > config.tpd:
+        logger.info("AI provider deferred provider=%s reason=request_too_large estimated_tokens=%s", config.name, estimated_tokens)
+        raise FreeAPIError(f"{config.name} request exceeds provider budget")
     if not budget.reserve(estimated_tokens):
         logger.info("AI provider deferred provider=%s reason=local_budget estimated_tokens=%s", config.name, estimated_tokens)
         raise FreeAPIError(f"{config.name} local provider budget unavailable")
@@ -406,7 +434,7 @@ def _attempt(
                 # JSON mode constrains syntax, not the legal evidence checks.
                 args["messages"][0]["content"] += (
                     "\nReturn ONLY a valid JSON object, without code fences, "
-                    "analysis, or commentary, following this JSON schema:\n"
+                    "analysis, commentary, schema metadata, or extra fields. Follow this JSON schema:\n"
                     + schema_text
                 )
                 
@@ -445,14 +473,19 @@ def _attempt(
                     )
                 else:
                     result = response_schema.model_validate_json(cleaned)
+            except json.JSONDecodeError:
+                logger.warning("AI response rejected provider=%s reason=invalid_json", config.name)
+                raise FreeAPIError("Invalid structured provider response.") from None
             except ValidationError as exc:
+                from app.intelligence.downstream_diagnostics import validation_details
+                details = validation_details(exc, response_schema)
                 # Never log response content or proprietary input.
                 logger.warning(
                     "AI response rejected provider=%s reason=schema_validation "
                     "fields=%s error_codes=%s",
                     config.name,
-                    ",".join(str(e.get("loc", ("unknown",))[0]) for e in exc.errors()[:5]),
-                    ",".join(str(e.get("type", "unknown")) for e in exc.errors()[:5]),
+                    ",".join(item["field"] for item in details[:5]),
+                    ",".join(item["error"] for item in details[:5]),
                 )
                 raise FreeAPIError("Invalid structured provider response.") from None
         else:
