@@ -73,3 +73,29 @@ def test_missing_evidence_is_not_invented():
     assert "Applicant eligibility" in missing
     assert "Original issuer notice" in missing
     assert "Professional qualifications" in missing
+
+
+def test_rejection_audit_retains_screened_record_and_flags_disagreement(monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app import candidate_queue as q
+    from app.models import AIOpportunityAnalysis
+    engine = create_engine("sqlite://")
+    q.CandidateQueue.__table__.create(engine)
+    q.ScanCheckpoint.__table__.create(engine)
+    AIOpportunityAnalysis.__table__.create(engine)
+    monkeypatch.setattr(q, "SessionLocal", sessionmaker(bind=engine))
+    raw = RawOpportunity(None, "Audit RFP", "example.org", "https://example.org/notice",
+                         "Original public tender")
+    assert q.enqueue(raw)
+    key, token, _, _ = q.claim()
+    q.finish(key, token, screened=True)
+    second = OpportunityAnalysis(decision="ACCEPT", confidence=95, reason="Explicit RFP",
+        title="Audit RFP", summary="External financial audit", opportunity_type="TENDER", status="ACTIVE")
+    monkeypatch.setattr(quality_audit, "analyze_opportunity", lambda **kw: second)
+    assert quality_audit.run_rejection_audit() == (1, 1, 0)
+    assert q.counts() == {"SCREENED": 1}
+    with q.SessionLocal() as db:
+        assert db.get(q.ScanCheckpoint, "quality-miss:" + key) is not None
+        assert db.get(q.CandidateQueue, key).state == "SCREENED"
+    assert quality_audit.run_rejection_audit() == (0, 0, 0)
