@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import logging
 import time
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -89,6 +90,7 @@ def process_one(raw):
 def drain():
     totals = dict(attempted=0, new=0, existing=0, rejected=0, review=0, screened=0, deferred=0, errors=0)
     consecutive = 0
+    by_source = defaultdict(Counter)
     # Grow a successful batch in small increments, never past the hard cap.
     # Existing provider budgets still gate each external API call.
     hard_cap = q.limit()
@@ -105,6 +107,8 @@ def drain():
             break
         key, token, raw, attempts = item
         totals["attempted"] += 1
+        source_totals = by_source[raw.source_name]
+        source_totals["attempted"] += 1
         try:
             # Keep a deterministic audit sample in the ordinary AI path.
             # This is a business-only pipeline, not an employment service.
@@ -116,16 +120,19 @@ def drain():
         except Exception:
             q.finish(key, token, error="processing_exception", attempts=attempts)
             totals["errors"] += 1
+            source_totals["errors"] += 1
             consecutive += 1
             log.exception("Candidate processing exception key=%s", key[:12])
         else:
             if status == "retry":
                 q.finish(key, token, error="classification_unavailable", attempts=attempts)
                 totals["deferred"] += 1
+                source_totals["deferred"] += 1
                 consecutive += 1
             else:
                 q.finish(key, token, screened=(status == "screened"))
                 totals[status] += 1
+                source_totals[status] += 1
                 consecutive = 0
                 healthy += 1
         if adaptive:
@@ -139,6 +146,8 @@ def drain():
         if consecutive >= 3:
             log.warning("Queue paused after three consecutive processing failures; pending work retained")
             break
+    for source_name, summary in sorted(by_source.items()):
+        log.info("Queue source yield source=%s outcomes=%s", source_name, dict(summary))
     return totals
 
 
