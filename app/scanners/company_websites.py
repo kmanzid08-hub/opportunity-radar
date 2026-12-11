@@ -720,7 +720,14 @@ class CompanyWebsiteScanner(BaseScanner):
             )
             if not recovery_only and os.getenv("BUSINESS_PRESCREEN", "").strip().lower() in {"1", "true", "yes", "on"}:
                 from app.candidate_prescreen import business_source_order
-                return business_source_order(list(db.scalars(statement).all()), limit)
+                candidates = list(db.scalars(statement).all())
+                if os.getenv("SOURCE_YIELD_RANKING", "").lower() in {"true", "1"}:
+                    from app.source_yield import recent_yield, rank_sources
+                    try:
+                        return rank_sources(candidates, limit, recent_yield())
+                    except Exception as exc:
+                        print("Source quality ranking unavailable:", type(exc).__name__)
+                return business_source_order(candidates, limit)
             return list(db.scalars(statement.limit(limit)).all())
 
     def _source_is_due(
@@ -1154,7 +1161,7 @@ class CompanyWebsiteScanner(BaseScanner):
             link_information = (
                 self._clean_text(
                     f"{link_text} "
-                    f"{absolute_url}"
+                    f"{urlparse(absolute_url).path}"
                 )
                 .lower()
             )
