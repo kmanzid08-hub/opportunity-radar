@@ -538,6 +538,14 @@ class JobInRwandaScanner(BaseScanner):
                 preview=preview,
             )
 
+        return self.build_from_detail(soup, listing_url, preview)
+
+    def build_from_detail(
+        self, soup: BeautifulSoup, listing_url: str, preview: dict[str, str] | None = None,
+    ) -> RawOpportunity | None:
+        """Build from a freshly retrieved detail page, not a cached preview."""
+        from app.intelligence.notice_evidence import explicit_submission_date
+        preview = preview or {}
         structured_data = self._extract_structured_data(soup)
 
         title = next(
@@ -584,7 +592,8 @@ class JobInRwandaScanner(BaseScanner):
         )
 
         deadline = (
-            self._extract_deadline_from_structured_data(
+            explicit_submission_date(description)
+            or self._extract_deadline_from_structured_data(
                 structured_data
             )
             or self._extract_deadline(page_text)
