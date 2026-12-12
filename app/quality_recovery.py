@@ -28,7 +28,7 @@ class ExpiredLotSchedule(ValueError):
 
 def fresh_notice(old, fetcher):
     parts = urlsplit(old.source_url)
-    if (parts.hostname or "").casefold() in {"jobinrwanda.com", "www.jobinrwanda.com"}:
+    if (parts.hostname or "").casefold() in {"jobinrwanda.com", "www.jobinrwanda.com", "d3k8njc8rb1lq5.cloudfront.net"}:
         if not parts.path.startswith("/job/") or not fetcher.permitted(old.source_url):
             return None
         soup = BeautifulSoup(fetcher.web.fetch(old.source_url, "PAGE"), "html.parser")
