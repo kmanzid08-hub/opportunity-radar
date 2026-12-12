@@ -529,6 +529,15 @@ def _attempt(
         raise FreeAPIError(f"{config.name} did not produce a valid response") from None
 
 
+def is_public_schema(response_schema):
+    if response_schema.__name__ in {"SourceAnalysis", "OpportunityAnalysis"}:
+        return True
+    if response_schema.__name__ == "NoticeSectionEvidence":
+        from app.intelligence.notice_sections import enabled
+        return enabled()
+    return False
+
+
 def generate_structured(
     prompt: str, response_schema: type[ResponseModel], *,
     system_instruction: str | None = None,
@@ -540,8 +549,7 @@ def generate_structured(
     # TriageResult, and readiness prompts include proprietary workspace
     # capabilities, personnel or bid information; never send those to free
     # evaluation services without a second explicit privacy decision.
-    public_schemas = {"SourceAnalysis", "OpportunityAnalysis"}
-    if response_schema.__name__ not in public_schemas and (
+    if not is_public_schema(response_schema) and (
         os.getenv("COMMUNITY_API_ALLOW_COMPANY_DATA", "").strip().lower()
         not in {"true", "1", "yes", "on"}
     ):
