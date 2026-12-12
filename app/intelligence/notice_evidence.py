@@ -6,13 +6,22 @@ assert a company's eligibility merely from keywords.
 from datetime import date, datetime
 import re
 
-_DATE = r"(?:\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]+\s+\d{4}|\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[./-]\d{1,2}[./-]\d{4})"
+_DATE = (
+    r"(?:\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]+\s+\d{4}|"
+    r"[A-Za-z]+\s+\d{1,2}(?:st|nd|rd|th)?(?:,\s*|\s+)\d{4}|"
+    r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[./-]\d{1,2}[./-]\d{4})"
+)
 _SUBMISSION = re.compile(
     r"\b(?:submission deadline|(?:bid|proposal|application) (?:submission )?deadline|"
     r"deadline for (?:the )?submission(?: of (?:technical and financial proposals|proposals|bids|applications|quotations|tenders))?|"
-    r"(?:bids|proposals|applications|quotations|tenders) (?:must|shall) be (?:received|submitted) (?:by|no later than)|"
     r"closing date for (?:submission of )?(?:bids|proposals|applications|tenders))"
     r"\s*[:\-]?\s*(?:is\s+|will be\s+|on\s+|by\s+|no later than\s+)?"
+    r"(?P<date>" + _DATE + r")\b", re.I
+)
+_SUBMIT_BY = re.compile(
+    r"\b(?:(?:bids|proposals|applications|quotations|tenders) (?:must|shall) be (?:received|submitted|delivered)"
+    r"|(?:bidders|applicants|tenderers|consultants) (?:must|shall) submit (?:their )?(?:bids|proposals|applications|quotations|tenders))"
+    r"(?:[^.!?;]{0,220}?)\b(?:by|no later than|not later than|before)\s*[:\-]?\s*"
     r"(?P<date>" + _DATE + r")\b", re.I
 )
 _CLOSURE = re.compile(
@@ -37,7 +46,8 @@ _SERVICE_TITLE = re.compile(
 
 def parse_date(value):
     value = re.sub(r"(?<=\d)(?:st|nd|rd|th)\b", "", value, flags=re.I)
-    for fmt in ("%d %B %Y", "%d %b %Y", "%Y-%m-%d"):
+    value = " ".join(value.replace(",", " ").split())
+    for fmt in ("%d %B %Y", "%d %b %Y", "%B %d %Y", "%b %d %Y", "%Y-%m-%d"):
         try:
             return datetime.strptime(value, fmt).date()
         except ValueError:
@@ -57,7 +67,7 @@ def parse_date(value):
 def explicit_submission_date(text):
     """Return only a unique, explicitly labelled bid-submission date."""
     flat = " ".join((text or "").split())
-    dates = {parse_date(m.group("date")) for m in _SUBMISSION.finditer(flat)}
+    dates = {parse_date(m.group("date")) for pattern in (_SUBMISSION, _SUBMIT_BY) for m in pattern.finditer(flat)}
     return dates.pop() if len(dates) == 1 and None not in dates else None
 
 
@@ -114,3 +124,39 @@ def guard_analysis(analysis, title, text, today):
     if deadline is not None and analysis.deadline != deadline:
         return analysis.model_copy(update={"deadline": deadline})
     return analysis
+
+
+def table_submission_dates(soup):
+    """Return all lot dates from an explicitly labelled submission column.
+
+    Fail closed on incomplete rows, mixed tables or ambiguous dates. A table
+    with one key/value deadline row is not a multi-lot tender schedule.
+    """
+    schedules = []
+    for table in soup.find_all("table"):
+        rows = table.find_all("tr")
+        for i, row in enumerate(rows[:3]):
+            cells = row.find_all(["th", "td"], recursive=False)
+            headers = [" ".join(c.get_text(" ", strip=True).casefold().split()) for c in cells]
+            if not any(re.search(r"\btender (?:number|description|reference)\b|\blot (?:number|description|no)\b", h) for h in headers):
+                continue
+            indices = [j for j, h in enumerate(headers) if re.search(r"\b(?:deadline for submission|submission deadline|bid submission deadline|closing date)\b", h)]
+            if len(indices) != 1 or len(headers) < 3:
+                continue
+            dates = []
+            for data in rows[i + 1:]:
+                columns = data.find_all(["td", "th"], recursive=False)
+                if not columns:
+                    continue
+                if len(columns) != len(headers) or any(c.get("colspan", "1") != "1" or c.get("rowspan", "1") != "1" for c in columns):
+                    return ()
+                cell = columns[indices[0]].get_text(" ", strip=True)
+                found = list(re.finditer(_DATE, cell))
+                parsed = parse_date(found[0].group()) if len(found) == 1 else None
+                if parsed is None:
+                    return ()
+                dates.append(parsed)
+            if dates:
+                schedules.extend(dates)
+            break
+    return tuple(schedules)

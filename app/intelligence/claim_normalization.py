@@ -28,6 +28,23 @@ def normalize_opportunity_claims(data: Any, schema_name: str) -> Any:
     if isinstance(data.get("$schema"), str) and data["$schema"] in dialects:
         data.pop("$schema")
         logger.info("AI response normalized field=$schema reason=json_dialect_metadata")
+    # Observed NVIDIA outputs occasionally put opportunity fields inside
+    # bidder_eligibility. Move only the known fields, and only when the
+    # top-level value is absent or exactly equal. Conflicting claims and
+    # unknown properties still fail the unchanged strict schema.
+    nested = data.get("bidder_eligibility")
+    if isinstance(nested, dict):
+        nested = dict(nested)
+        for field in (
+            "experience_requirements", "qualification_requirements",
+            "deliverables", "submission_method", "submission_address",
+        ):
+            if field not in nested:
+                continue
+            if field not in data or data[field] == nested[field]:
+                data[field] = nested.pop(field)
+                logger.info("AI claim normalized field=%s reason=misplaced_known_field", field)
+        data["bidder_eligibility"] = nested
     # Normalize representation only. Never split or infer substantive claims.
     # The documented decision field remains authoritative.
     if "decision" in data and "decision_verb" in data:

@@ -913,7 +913,7 @@ class JobInRwandaScanner(BaseScanner):
 
         # A page may include the employer biography and unrelated job cards.
         # Prefer the actual listing-specific text with explicit bid evidence.
-        from app.intelligence.notice_evidence import explicit_submission_date, has_firm_invitation
+        from app.intelligence.notice_evidence import explicit_submission_date
         candidates = []
         for selector in selectors:
             for element in soup.select(selector)[:8]:
@@ -927,7 +927,7 @@ class JobInRwandaScanner(BaseScanner):
                 description = self._clean_text(copied.get_text(" ", strip=True))
                 if len(description) >= 80:
                     candidates.append(description)
-                    if explicit_submission_date(description) is not None and has_firm_invitation(description):
+                    if explicit_submission_date(description) is not None and re.search(r"\b(?:tender|bids?|proposals?|quotations?)\b", description, re.I):
                         return description
         if candidates:
             return candidates[0]

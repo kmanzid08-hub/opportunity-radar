@@ -995,6 +995,11 @@ class CompanyWebsiteScanner(BaseScanner):
         source_name: str,
     ) -> RawOpportunity | None:
 
+        from app.intelligence.notice_evidence import table_submission_dates
+        lot_dates = table_submission_dates(soup)
+        if lot_dates and max(lot_dates) < date.today():
+            return None  # Every explicitly listed lot is past its submission date.
+
         title = self._extract_title(
             soup
         )
