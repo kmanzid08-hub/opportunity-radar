@@ -32,7 +32,7 @@ OPPORTUNITY_SYSTEM_INSTRUCTION = dedent(
     REJECT employment (including Audit Manager vacancies), news, articles,
     training/events, awards, directories, marketing and non-actionable pages.
     REVIEW thin, ambiguous or low-confidence evidence. Independent financial
-    assessments can be services without the word audit. A specific accessible
+    assessments can be services without the word audit. Recruitment of an external\n    audit firm, or an invitation to firms to submit technical/financial proposals,\n    is procurement, not employment. Payroll/staff audit scope is not a vacancy.\n    Distinguish bid deadlines from audit periods, clarification and report dates. A specific accessible
     repost with buyer and substantive notice is valid; a paid/gated aggregator
     or generic listing alone is not. Determine ACTIVE/CLOSED/EXPIRED/UPCOMING/
     UNKNOWN from dates and context; never invent dates or active status.
@@ -62,7 +62,7 @@ OPPORTUNITY_SYSTEM_INSTRUCTION = dedent(
     Legacy country = sole delivery country, MULTI_COUNTRY if several, else null.
     Country fields must contain country names, not cities or regions.
 
-    Source role is independent of validity: AUTHORITATIVE is issuer's original
+    Prefer exact submission-date wording (including ordinal days). A job-board\n    source or unrelated employer-profile text does not determine notice type.\n\n    Source role is independent of validity: AUTHORITATIVE is issuer's original
     notice; DISCOVERY_ONLY is listing; REPOST is republished; otherwise UNKNOWN.
     buyer_website requires an observed issuer link. original_source_url must be
     an observed specific original notice/document link, or this authoritative
