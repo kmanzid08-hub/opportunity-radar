@@ -60,6 +60,40 @@ def main() -> None:
             CompanyOpportunityMatch.opportunity_id.in_(set(verified))
         ))) if verified else []
 
+        # Existing positive records can disappear from the current feed for
+        # reasons other than a lower fit score. Count those reasons separately.
+        historical = list(db.execute(
+            select(CompanyOpportunityMatch, Opportunity).join(
+                Opportunity, Opportunity.id == CompanyOpportunityMatch.opportunity_id
+            ).where(
+                CompanyOpportunityMatch.organization_id.in_([p.company_id for p in profiles]),
+                CompanyOpportunityMatch.qualifies_for_feed.is_(True),
+                Opportunity.workspace_id.is_(None),
+            ).limit(5000)
+        ))
+        visibility = {p.company_id: Counter() for p in profiles}
+        profile_map = {p.company_id: p for p in profiles}
+        for record, notice in historical:
+            counts = visibility[record.organization_id]
+            counts["stored_positive"] += 1
+            if notice.is_expired or (notice.deadline is not None and notice.deadline < today):
+                counts["expired_or_past_deadline"] += 1
+            elif notice.id not in ids:
+                counts["outside_audit_window"] += 1
+            elif notice.id not in analyses:
+                counts["no_current_analysis"] += 1
+            elif notice.id not in verified:
+                counts["not_verified"] += 1
+            elif not match_is_current(record, profile=profile_map[record.organization_id], analysis=verified[notice.id]):
+                counts["stale_or_error"] += 1
+            elif _match_from_record(record) is None:
+                counts["invalid_match"] += 1
+            else:
+                counts["current_positive"] += 1
+
+    for company_id, counts in visibility.items():
+        log.info("Match audit stored-positive visibility company=%s reasons=%s", company_id, dict(counts))
+
     lookup = {(row.organization_id, row.opportunity_id): row for row in matches}
     log.info("Match audit verified_notices=%s active_companies=%s", len(verified), len(profiles))
     for profile in profiles:
