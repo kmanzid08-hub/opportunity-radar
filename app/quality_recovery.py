@@ -15,7 +15,8 @@ from app.controlled_network import display_url
 from app.direct_tender_discovery import DirectFetcher
 from app.intelligence.notice_evidence import explicit_closure, explicit_submission_date, firm_notice_conflict, table_submission_dates
 from app.intelligence.opportunity_pipeline import (
-    OpportunityProcessingStatus, process_opportunity_candidate,
+    OpportunityProcessingStatus, process_opportunity_candidate, load_canonical_analyses,
+    opportunity_quality_status,
 )
 from app.scanners.job_in_rwanda import JobInRwandaScanner
 
@@ -78,13 +79,14 @@ def pending_recovery(limit):
     return selected[:limit]
 
 
-def run_quality_recovery(limit=3, *, fetcher=None, analyze=None, save=None):
+def run_quality_recovery(limit=3, *, fetcher=None, analyze=None, save=None, candidates=None):
     from app.queued_scanner import save_verified_outcome
     fetcher = fetcher or DirectFetcher(limit=limit)
     analyze = analyze or process_opportunity_candidate
     save = save or save_verified_outcome
     recovered = deferred = 0
-    for key, old in pending_recovery(limit):
+    selected = pending_recovery(limit) if candidates is None else list(candidates)[:limit]
+    for key, old in selected:
         q.record_checkpoint("quality-retry:" + key)
         try:
             raw = fresh_notice(old, fetcher)
@@ -124,3 +126,56 @@ def run_quality_recovery(limit=3, *, fetcher=None, analyze=None, save=None):
                         } else "fetch_or_analysis_failed",
                         display_url(old.source_url))
     return recovered, deferred
+
+
+def pending_positive_rechecks(company_ids, limit=2):
+    """Previously positive, still open public notices with nonverified analysis."""
+    from app.models import Opportunity, CompanyOpportunityMatch
+    from app.schemas import RawOpportunity
+
+    if not company_ids:
+        return []
+    stamp = q.now()
+    with q.SessionLocal() as db:
+        notices = list(db.scalars(select(Opportunity).where(
+            Opportunity.id.in_(select(CompanyOpportunityMatch.opportunity_id).where(
+                CompanyOpportunityMatch.organization_id.in_(company_ids),
+                CompanyOpportunityMatch.qualifies_for_feed.is_(True),
+            )),
+            Opportunity.workspace_id.is_(None), Opportunity.is_expired.is_(False),
+            or_(Opportunity.deadline.is_(None), Opportunity.deadline >= stamp.date()),
+        ).order_by(Opportunity.deadline.asc().nulls_last(), Opportunity.id.asc()).limit(100)))
+        analyses = load_canonical_analyses(db, {n.id for n in notices})
+        pending = []
+        for notice in notices:
+            analysis = analyses.get(notice.id)
+            if analysis is not None and opportunity_quality_status(analysis) is OpportunityProcessingStatus.VERIFIED:
+                continue
+            key = "positive:" + str(notice.id)
+            last = db.get(q.ScanCheckpoint, "quality-retry:" + key)
+            if last is not None:
+                recorded = last.completed_at
+                if recorded.tzinfo is None:
+                    recorded = recorded.replace(tzinfo=timezone.utc)
+                if stamp - recorded < timedelta(hours=3):
+                    continue
+            log.info(
+                "Positive-match recheck id=%s decision=%s status=%s role=%s url=%s",
+                notice.id,
+                analysis.decision.value if analysis else "MISSING",
+                analysis.status.value if analysis else "UNKNOWN",
+                analysis.source_role.value if analysis else "UNKNOWN",
+                display_url(notice.source_url),
+            )
+            pending.append((key, RawOpportunity(
+                notice.organisation_name, notice.title, notice.source_name,
+                notice.source_url, deadline=notice.deadline,
+            )))
+            if len(pending) >= limit:
+                break
+        return pending
+
+
+def run_positive_rechecks(company_ids, limit=2):
+    """Reuse the strict recovery worker, without trusting stored positive scores."""
+    return run_quality_recovery(limit=limit, candidates=pending_positive_rechecks(company_ids, limit))
