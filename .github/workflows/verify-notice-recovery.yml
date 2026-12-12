@@ -1,0 +1,32 @@
+name: Verify notice recovery
+on:
+  push:
+    branches: [fix/recovery-quality-20261212]
+  pull_request:
+    branches: [global-saas-development]
+    paths:
+      - 'app/intelligence/**'
+      - 'tests/test_notice_recovery_20261212.py'
+      - '.github/workflows/verify-notice-recovery.yml'
+permissions:
+  contents: read
+jobs:
+  recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      DATABASE_URL: sqlite:///./recovery-test.db
+      ENABLE_INTERNAL_SCHEDULER: 'false'
+      APP_ENV: test
+      AI_SHARED_PROVIDER_BUDGETS: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -m compileall -q app
+      - run: python -m pytest -q -s tests/test_ai_prompt_efficiency.py tests/test_free_api_fallback.py tests/test_ai_quota_refund.py tests/test_ai_response_recovery_20261206.py tests/test_nvidia_structured_json_mode.py tests/test_conservative_ai_normalization.py tests/test_unverified_bidder_evidence_recovery.py tests/test_matching_diagnostics.py tests/test_crawler_navigation_and_ai_formats.py tests/test_durable_candidate_queue.py tests/test_company_matching_recovery.py tests/test_business_source_yield.py tests/test_opportunity_quality.py tests/test_notice_recovery_20261212.py
