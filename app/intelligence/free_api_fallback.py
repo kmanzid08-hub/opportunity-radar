@@ -379,6 +379,24 @@ def _schema_response_format(schema: type[BaseModel]) -> dict[str, Any]:
     }
 
 
+def _completion_budget(config, response_schema, prompt, system, schema_text):
+    if response_schema is None:
+        return 1200
+    if response_schema.__name__ == "NoticeSectionEvidence":
+        # Short verbatim quote extraction has a smaller output contract than
+        # a full opportunity. A truncated answer is still rejected below.
+        return 1800 if config.name == "nvidia" else 1500
+    maximum = 3000 if config.name == "nvidia" else 2000
+    if config.name == "groq" and response_schema.__name__ == "OpportunityAnalysis":
+        # When the exact input nearly fits, reserve a smaller output
+        # allowance instead of rejecting it automatically. Never below 1500.
+        # This neither trims evidence nor increases provider limits.
+        available = min(config.tpm, config.tpd) - _reserve_usage(prompt, system, schema_text, 0)
+        if 1500 <= available < maximum:
+            return available
+    return maximum
+
+
 def _attempt(
     config: ProviderConfig,
     *,
@@ -393,7 +411,7 @@ def _attempt(
     )
     # A moderately larger NVIDIA allowance avoids truncating detailed tenders.
     # Groq remains conservative to respect the smaller free-tier TPM budget.
-    completion_allowance = (3000 if config.name == "nvidia" else 2000) if response_schema is not None else 1200
+    completion_allowance = _completion_budget(config, response_schema, prompt, system_instruction, schema_text)
     estimated_tokens = _reserve_usage(
         prompt, system_instruction, schema_text, completion_allowance
     )
@@ -421,7 +439,7 @@ def _attempt(
         client = OpenAI(
             api_key=config.api_key,
             base_url=config.base_url,
-            timeout=float(_setting(os.environ, f"{config.name.upper()}_TIMEOUT_SECONDS", 22 if config.name == "nvidia" else 45)),
+            timeout=float(_setting(os.environ, f"{config.name.upper()}_TIMEOUT_SECONDS", 35 if config.name == "nvidia" else 45)),
             max_retries=0,
         )
         args: dict[str, Any] = {
