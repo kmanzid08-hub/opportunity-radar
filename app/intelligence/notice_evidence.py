@@ -74,3 +74,43 @@ def firm_notice_conflict(title, text, today):
 
 def has_firm_invitation(text):
     return bool(_FIRM.search(" ".join((text or "").split())))
+
+
+def guard_analysis(analysis, title, text, today):
+    """Use exact notice evidence to prevent contradictory negative decisions.
+
+    The guard never promotes a notice. A conflicting rejection remains REVIEW
+    until independently verified. An explicitly closed/past notice cannot pass.
+    """
+    from app.intelligence.schemas import AnalysisDecision, OpportunityStatus, OpportunityType
+    deadline = explicit_submission_date(text)
+    if explicit_closure(text):
+        return analysis.model_copy(update={
+            "decision": AnalysisDecision.REJECT, "status": OpportunityStatus.CLOSED,
+            "reason": "The notice explicitly states that submissions or the tender are closed.",
+        })
+    if deadline is not None and deadline < today:
+        return analysis.model_copy(update={
+            "decision": AnalysisDecision.REJECT, "status": OpportunityStatus.EXPIRED,
+            "deadline": deadline,
+            "reason": "The explicitly stated submission deadline has passed.",
+        })
+    negative = (
+        analysis.decision is AnalysisDecision.REJECT
+        or analysis.opportunity_type in {
+            OpportunityType.JOB_VACANCY, OpportunityType.ARTICLE, OpportunityType.NEWS,
+            OpportunityType.TRAINING, OpportunityType.EVENT, OpportunityType.DIRECTORY,
+            OpportunityType.MARKETING, OpportunityType.AWARD_NOTICE,
+            OpportunityType.CLOSED_OPPORTUNITY, OpportunityType.INFORMATION_PAGE,
+        }
+        or analysis.status in {OpportunityStatus.CLOSED, OpportunityStatus.EXPIRED}
+    )
+    if negative and firm_notice_conflict(title, text, today):
+        return analysis.model_copy(update={
+            "decision": AnalysisDecision.REVIEW, "opportunity_type": OpportunityType.UNKNOWN,
+            "status": OpportunityStatus.UNKNOWN, "deadline": deadline,
+            "reason": "Conflicting assessment: the notice explicitly invites firms and has a current submission deadline. Independent verification required.",
+        })
+    if deadline is not None and analysis.deadline != deadline:
+        return analysis.model_copy(update={"deadline": deadline})
+    return analysis
