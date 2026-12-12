@@ -28,7 +28,7 @@ MAX_PACKET_CHARS = 22000
 
 class NoticeSectionEvidence(IntelligenceSchema):
     quotes: list[str] = Field(
-        default_factory=list, max_length=12,
+        max_length=12,
         description="Verbatim contiguous excerpts only; no paraphrases or inferred claims.",
     )
 
