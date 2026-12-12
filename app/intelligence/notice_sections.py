@@ -109,6 +109,15 @@ def _write(key, quotes):
             db.rollback()
 
 
+def compact_excerpts(quotes):
+    # Drop only literal duplicate/subsumed excerpts, not unique requirements.
+    # Keep order, and mark each discontinuity explicitly in the final prompt.
+    unique = list(dict.fromkeys(quotes))
+    kept = [quote for quote in unique
+            if not any(quote != other and quote in other for other in unique)]
+    return "\n---\n".join(kept)
+
+
 def section_packet(text, client, *, max_new=4, read=None, write=None):
     """Return a packet only after all sections were assessed successfully.
 
@@ -152,7 +161,7 @@ def section_packet(text, client, *, max_new=4, read=None, write=None):
         for quote in quotes:
             if quote not in extracted:
                 extracted.append(quote)
-    packet = "\n[Separate verbatim excerpt; intervening text may be omitted]\n".join(extracted)
+    packet = compact_excerpts(extracted)
     if not packet or len(packet) > MAX_PACKET_CHARS:
         raise GeminiResponseError("Section evidence packet empty or too large; review required")
     log.info("Section evidence complete sections=%s new=%s quotes=%s chars=%s",
