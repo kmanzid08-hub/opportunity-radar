@@ -43,7 +43,7 @@ def pending_recovery(limit):
         ).order_by(q.ScanCheckpoint.completed_at.asc()).limit(500)))
         for marker in markers:
             key = marker.name.split(":", 1)[1]
-            if key in seen or db.get(q.ScanCheckpoint, "quality-recovered:" + key):
+            if key in seen or db.get(q.ScanCheckpoint, "quality-recovered:" + key) or db.get(q.ScanCheckpoint, "quality-resolved:" + key):
                 continue
             retry = db.get(q.ScanCheckpoint, "quality-retry:" + key)
             if retry is not None:
@@ -82,7 +82,7 @@ def run_quality_recovery(limit=3, *, fetcher=None, analyze=None, save=None):
             today = q.now().date()
             deadline = explicit_submission_date(raw.description)
             if explicit_closure(raw.description) or (deadline is not None and deadline < today):
-                q.record_checkpoint("quality-recovered:" + key)
+                q.record_checkpoint("quality-resolved:" + key)
                 log.info("Quality recovery closed_or_expired url=%s", display_url(old.source_url))
                 continue
             # Recovery is intentionally stricter than ordinary ingestion:
