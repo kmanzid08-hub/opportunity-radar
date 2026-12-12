@@ -196,9 +196,11 @@ def run_queued_scan():
     q.ensure_queue()
     profiles = load_active_company_profiles(None)
     if enabled("QUALITY_RECOVERY"):
-        from app.quality_recovery import run_quality_recovery
+        from app.quality_recovery import run_quality_recovery, run_positive_rechecks
         recovered, deferred_recovery = run_quality_recovery(limit=3)
         log.info("Pre-scan recovery recovered=%s deferred=%s", recovered, deferred_recovery)
+        restored, deferred_positive = run_positive_rechecks([p.company_id for p in profiles], limit=2)
+        log.info("Previously positive rechecks restored=%s deferred=%s", restored, deferred_positive)
     if enabled("QUEUE_PROCESS_ONLY"):
         found, added, discovery_errors = 0, 0, 0
     else:
