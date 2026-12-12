@@ -121,6 +121,8 @@ def drain():
     target = min(12, hard_cap) if adaptive else hard_cap
     started = time.monotonic()
     healthy = 0
+    quota_pauses = 0
+    from app.intelligence.free_api_fallback import reset_minute_deferral, minute_deferral_seen
     while totals["attempted"] < target:
         if adaptive and time.monotonic() - started >= 600:
             log.info("Queue reached ten-minute processing budget")
@@ -132,6 +134,7 @@ def drain():
         totals["attempted"] += 1
         source_totals = by_source[raw.source_name]
         source_totals["attempted"] += 1
+        reset_minute_deferral()
         try:
             # Keep a deterministic audit sample in the ordinary AI path.
             # This is a business-only pipeline, not an employment service.
@@ -152,6 +155,19 @@ def drain():
                 totals["deferred"] += 1
                 source_totals["deferred"] += 1
                 consecutive += 1
+                # Wait only after an observed minute-window exhaustion, with
+                # no quota increases and at most two pauses per scan.
+                if (
+                    enabled("CANDIDATE_QUOTA_RECOVERY") and minute_deferral_seen()
+                    and quota_pauses < 2 and time.monotonic() - started < 530
+                    and totals["attempted"] < hard_cap
+                ):
+                    quota_pauses += 1
+                    log.info("Quota recovery pause=%s seconds=62; other queued work resumes", quota_pauses)
+                    time.sleep(62)
+                    consecutive = 0
+                    healthy = 0
+                    target = min(hard_cap, max(target, totals["attempted"] + 3))
             else:
                 if status in {"review", "rejected", "screened"} and firm_notice_conflict(raw.title, raw.description or "", q.now().date()):
                     q.record_checkpoint("quality-conflict:" + key)
