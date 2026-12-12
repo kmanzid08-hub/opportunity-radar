@@ -900,10 +900,10 @@ class JobInRwandaScanner(BaseScanner):
         Extract the full listing description.
         """
         selectors = (
-            ".field--name-body",
             ".field--name-field-job-description",
             ".job-description",
             ".job-content",
+            ".field--name-body",
             ".description",
             "article .content",
             "article .field--type-text-with-summary",
@@ -911,30 +911,26 @@ class JobInRwandaScanner(BaseScanner):
             "main",
         )
 
+        # A page may include the employer biography and unrelated job cards.
+        # Prefer the actual listing-specific text with explicit bid evidence.
+        from app.intelligence.notice_evidence import explicit_submission_date, has_firm_invitation
+        candidates = []
         for selector in selectors:
-            element = soup.select_one(selector)
-
-            if element is None:
-                continue
-
-            copied = BeautifulSoup(
-                str(element),
-                "html.parser",
-            )
-
-            for unwanted in copied.select(
-                "script, style, nav, form, footer, aside, "
-                ".breadcrumb, .social-share, .share, "
-                ".related-jobs, .similar-jobs"
-            ):
-                unwanted.decompose()
-
-            description = self._clean_text(
-                copied.get_text(" ", strip=True)
-            )
-
-            if len(description) >= 80:
-                return description
+            for element in soup.select(selector)[:8]:
+                copied = BeautifulSoup(str(element), "html.parser")
+                for unwanted in copied.select(
+                    "script, style, nav, form, footer, aside, "
+                    ".breadcrumb, .social-share, .share, "
+                    ".related-jobs, .similar-jobs"
+                ):
+                    unwanted.decompose()
+                description = self._clean_text(copied.get_text(" ", strip=True))
+                if len(description) >= 80:
+                    candidates.append(description)
+                    if explicit_submission_date(description) is not None and has_firm_invitation(description):
+                        return description
+        if candidates:
+            return candidates[0]
 
         meta_description = soup.select_one(
             'meta[name="description"]'
@@ -1019,7 +1015,6 @@ class JobInRwandaScanner(BaseScanner):
                     result["deadline"] = (
                         item.get("validThrough")
                         or item.get("expires")
-                        or item.get("dateModified")
                     )
 
                 if not result.get("organisation_name"):
