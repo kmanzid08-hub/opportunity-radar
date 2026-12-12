@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.database import SessionLocal
 from app.intelligence.gemini_client import GeminiError
 from app.intelligence.opportunity_analyzer import analyze_opportunity
+from app.intelligence.notice_evidence import guard_analysis
 from app.intelligence.schemas import (
     AnalysisDecision,
     OpportunityAnalysis,
@@ -419,6 +420,12 @@ def _persist_error(
                 AIOpportunityAnalysis.source_url == raw.source_url
             )
         )
+        # A provider outage must not erase the last successful extraction.
+        # Keep its fingerprint and timestamp so changed content remains due.
+        if record is not None and record.analysis_data is not None:
+            record.error_reason = reason
+            db.commit()
+            return
         if record is None:
             record = AIOpportunityAnalysis(
                 source_url=raw.source_url,
@@ -472,6 +479,8 @@ def process_opportunity_candidate(
     *,
     country_context: str | None = None,
     analyzer: OpportunityAnalyzer | None = None,
+    force_reanalysis: bool = False,
+    require_verified: bool = False,
 ) -> OpportunityProcessingOutcome:
     """Analyze, cache, quality-gate, and prepare one crawler candidate."""
     effective_country = country_context or raw.country_context
@@ -479,13 +488,13 @@ def process_opportunity_candidate(
         raw,
         country_context=effective_country,
     )
-    cached = _cached_analysis(
+    cached = None if force_reanalysis else _cached_analysis(
         source_url=raw.source_url,
         content_fingerprint=content_fingerprint,
     )
     if cached is not None:
         analysis, cached_opportunity_id, cached_source_url = cached
-        resolved = _resolve_provenance(raw, analysis)
+        resolved = _resolve_provenance(raw, guard_analysis(analysis, raw.title, raw.description or "", _utc_now().date()))
         if cached_source_url != raw.source_url or resolved != analysis:
             cached_opportunity_id = _persist_analysis(
                 raw=raw,
@@ -515,11 +524,12 @@ def process_opportunity_candidate(
             arguments["outgoing_links"] = raw.outgoing_links
         analysis = analyze(**arguments)
     except GeminiError:
-        _persist_error(
-            raw=raw,
-            content_fingerprint=content_fingerprint,
-            reason="Gemini opportunity analysis failed.",
-        )
+        if not require_verified:
+            _persist_error(
+                raw=raw,
+                content_fingerprint=content_fingerprint,
+                reason="Gemini opportunity analysis failed.",
+            )
         return OpportunityProcessingOutcome(
             status=OpportunityProcessingStatus.ERROR,
             analysis=None,
@@ -527,18 +537,23 @@ def process_opportunity_candidate(
         )
 
     if not isinstance(analysis, OpportunityAnalysis):
-        _persist_error(
-            raw=raw,
-            content_fingerprint=content_fingerprint,
-            reason="Gemini returned an invalid opportunity analysis.",
-        )
+        if not require_verified:
+            _persist_error(
+                raw=raw,
+                content_fingerprint=content_fingerprint,
+                reason="Gemini returned an invalid opportunity analysis.",
+            )
         return OpportunityProcessingOutcome(
             status=OpportunityProcessingStatus.ERROR,
             analysis=None,
             analyzed=True,
         )
 
+    analysis = guard_analysis(analysis, raw.title, raw.description or "", _utc_now().date())
     analysis = _resolve_provenance(raw, analysis)
+
+    if require_verified and opportunity_quality_status(analysis) is not OpportunityProcessingStatus.VERIFIED:
+        return _outcome(raw=raw, analysis=analysis, analyzed=True, duplicate_opportunity_id=None)
 
     duplicate_id = _persist_analysis(
         raw=raw,

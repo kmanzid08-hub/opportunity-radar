@@ -6,10 +6,12 @@ import logging
 import time
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
+from dataclasses import replace
 from zoneinfo import ZoneInfo
 
 from app import candidate_queue as q
 from app.candidate_prescreen import clear_employment_reason
+from app.intelligence.notice_evidence import firm_notice_conflict, explicit_submission_date
 from app.scanners.company_websites import CompanyWebsiteScanner
 from app.scanners.job_in_rwanda import JobInRwandaScanner
 from app.intelligence.opportunity_pipeline import (
@@ -79,15 +81,17 @@ def discover(profiles):
     return found, added, errors
 
 
-def process_one(raw):
+def save_verified_outcome(raw, result):
     from app.scanner import save_opportunity, refresh_duplicate_opportunity
-    result = process_opportunity_candidate(raw, country_context=raw.country_context)
-    if result.status is OpportunityProcessingStatus.ERROR:
-        return "retry"
-    if result.status in {OpportunityProcessingStatus.REVIEW, OpportunityProcessingStatus.REJECTED}:
-        return "review" if result.status is OpportunityProcessingStatus.REVIEW else "rejected"
+    if result.status is not OpportunityProcessingStatus.VERIFIED:
+        raise ValueError("Only verified outcomes may be saved")
     if result.duplicate_opportunity_id is not None:
-        refresh_duplicate_opportunity(result.duplicate_opportunity_id, raw)
+        deadline = result.analysis.deadline if result.analysis is not None else None
+        explicit = explicit_submission_date(raw.description or "")
+        refresh_duplicate_opportunity(
+            result.duplicate_opportunity_id, replace(raw, deadline=deadline),
+            verified_deadline=explicit if explicit == deadline else None,
+        )
         return "existing"
     if result.filtered_opportunity is None:
         raise RuntimeError("Verified notice missing persistence payload")
@@ -95,6 +99,15 @@ def process_one(raw):
     if link_analysis_to_saved_opportunity(result.filtered_opportunity.source_url) is None:
         raise RuntimeError("Opportunity analysis link not committed")
     return "new" if created else "existing"
+
+
+def process_one(raw):
+    result = process_opportunity_candidate(raw, country_context=raw.country_context)
+    if result.status is OpportunityProcessingStatus.ERROR:
+        return "retry"
+    if result.status in {OpportunityProcessingStatus.REVIEW, OpportunityProcessingStatus.REJECTED}:
+        return "review" if result.status is OpportunityProcessingStatus.REVIEW else "rejected"
+    return save_verified_outcome(raw, result)
 
 
 def drain():
@@ -108,6 +121,8 @@ def drain():
     target = min(12, hard_cap) if adaptive else hard_cap
     started = time.monotonic()
     healthy = 0
+    quota_pauses = 0
+    from app.intelligence.free_api_fallback import reset_minute_deferral, minute_deferral_seen
     while totals["attempted"] < target:
         if adaptive and time.monotonic() - started >= 600:
             log.info("Queue reached ten-minute processing budget")
@@ -119,6 +134,7 @@ def drain():
         totals["attempted"] += 1
         source_totals = by_source[raw.source_name]
         source_totals["attempted"] += 1
+        reset_minute_deferral()
         try:
             # Keep a deterministic audit sample in the ordinary AI path.
             # This is a business-only pipeline, not an employment service.
@@ -139,7 +155,22 @@ def drain():
                 totals["deferred"] += 1
                 source_totals["deferred"] += 1
                 consecutive += 1
+                # Wait only after an observed minute-window exhaustion, with
+                # no quota increases and at most two pauses per scan.
+                if (
+                    enabled("CANDIDATE_QUOTA_RECOVERY") and minute_deferral_seen()
+                    and quota_pauses < 2 and time.monotonic() - started < 530
+                    and totals["attempted"] < hard_cap
+                ):
+                    quota_pauses += 1
+                    log.info("Quota recovery pause=%s seconds=62; other queued work resumes", quota_pauses)
+                    time.sleep(62)
+                    consecutive = 0
+                    healthy = 0
+                    target = min(hard_cap, max(target, totals["attempted"] + 3))
             else:
+                if status in {"review", "rejected", "screened"} and firm_notice_conflict(raw.title, raw.description or "", q.now().date()):
+                    q.record_checkpoint("quality-conflict:" + key)
                 q.finish(key, token, screened=(status == "screened"))
                 totals[status] += 1
                 source_totals[status] += 1
@@ -164,6 +195,10 @@ def drain():
 def run_queued_scan():
     q.ensure_queue()
     profiles = load_active_company_profiles(None)
+    if enabled("QUALITY_RECOVERY"):
+        from app.quality_recovery import run_quality_recovery
+        recovered, deferred_recovery = run_quality_recovery(limit=3)
+        log.info("Pre-scan recovery recovered=%s deferred=%s", recovered, deferred_recovery)
     if enabled("QUEUE_PROCESS_ONLY"):
         found, added, discovery_errors = 0, 0, 0
     else:

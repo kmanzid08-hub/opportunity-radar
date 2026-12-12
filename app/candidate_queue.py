@@ -67,6 +67,18 @@ def complete_job_board(stamp=None):
         db.commit()
 
 
+def record_checkpoint(name, stamp=None):
+    """Idempotent public scan bookkeeping; never write an opportunity decision."""
+    stamp = stamp or now()
+    with SessionLocal() as db:
+        row = db.get(ScanCheckpoint, name)
+        if row is None:
+            db.add(ScanCheckpoint(name=name, completed_at=stamp))
+        else:
+            row.completed_at = stamp
+        db.commit()
+
+
 def now():
     return datetime.now(timezone.utc)
 

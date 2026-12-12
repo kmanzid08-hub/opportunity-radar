@@ -7,6 +7,7 @@ from sqlalchemy import select
 from app import candidate_queue as q
 from app.models import AIOpportunityAnalysis
 from app.intelligence.opportunity_analyzer import analyze_opportunity
+from app.intelligence.notice_evidence import explicit_submission_date, firm_notice_conflict, guard_analysis
 from app.intelligence.opportunity_pipeline import (
     OpportunityProcessingStatus, opportunity_quality_status,
     build_opportunity_content_fingerprint,
@@ -47,10 +48,14 @@ def run_rejection_audit(limit=3):
             if len(entries) >= limit:
                 break
             marker = "quality-audit:" + candidate.key
-            if db.get(q.ScanCheckpoint, marker) or db.get(q.ScanCheckpoint, "quality-miss:" + candidate.key):
-                continue
             raw = q.unpack(candidate.payload)
-            if raw.deadline and raw.deadline < today:
+            literal = explicit_submission_date(raw.description or "")
+            effective_deadline = literal or raw.deadline
+            if effective_deadline and effective_deadline < today:
+                continue
+            if any(db.get(q.ScanCheckpoint, prefix + candidate.key) for prefix in (
+                "quality-miss:", "quality-conflict:", "quality-recovered:", "quality-resolved:",
+            )):
                 continue
             original = db.scalar(select(AIOpportunityAnalysis).where(
                 AIOpportunityAnalysis.source_url == raw.source_url,
@@ -68,7 +73,15 @@ def run_rejection_audit(limit=3):
                     continue
                 if old not in {"REJECTED", "REVIEW"}:
                     continue
+            # Contradictory evidence is sufficient to queue a fresh review,
+            # not sufficient to promote the old rejection.
+            if firm_notice_conflict(raw.title, raw.description or "", today):
+                db.add(q.ScanCheckpoint(name="quality-conflict:" + candidate.key, completed_at=q.now()))
+                continue
+            if db.get(q.ScanCheckpoint, marker):
+                continue
             entries.append((marker, raw, old))
+        db.commit()
     completed = disagreement = failures = 0
     for marker, raw, old in entries:
         try:
@@ -77,6 +90,7 @@ def run_rejection_audit(limit=3):
                 source_name=raw.source_name, source_organisation=raw.organisation_name,
                 outgoing_links=raw.outgoing_links, country_hint=raw.country_context,
             )
+            analysis = guard_analysis(analysis, raw.title, raw.description or "", q.now().date())
             new = opportunity_quality_status(analysis).value
             # Checkpoint records the audit was done; the original queue payload
             # and analysis remain unchanged. Public URL is available for review.

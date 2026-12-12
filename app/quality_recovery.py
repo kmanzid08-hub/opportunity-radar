@@ -1,0 +1,107 @@
+"""Bounded, fresh-source recovery of previously disputed public notices.
+
+Do not restore from an audit score or an old queue payload. Fetch the current
+notice, reclassify without cache, and save only a verified, unexpired result.
+"""
+from datetime import timedelta, timezone
+import logging
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+from bs4 import BeautifulSoup
+from sqlalchemy import or_, select
+
+from app import candidate_queue as q
+from app.controlled_network import display_url
+from app.direct_tender_discovery import DirectFetcher
+from app.intelligence.notice_evidence import explicit_closure, explicit_submission_date, firm_notice_conflict
+from app.intelligence.opportunity_pipeline import (
+    OpportunityProcessingStatus, process_opportunity_candidate,
+)
+from app.scanners.job_in_rwanda import JobInRwandaScanner
+
+log = logging.getLogger(__name__)
+
+
+def fresh_notice(old, fetcher):
+    parts = urlsplit(old.source_url)
+    if (parts.hostname or "").casefold() in {"jobinrwanda.com", "www.jobinrwanda.com"}:
+        if not parts.path.startswith("/job/") or not fetcher.permitted(old.source_url):
+            return None
+        soup = BeautifulSoup(fetcher.web.fetch(old.source_url, "PAGE"), "html.parser")
+        return JobInRwandaScanner().build_from_detail(soup, old.source_url)
+    return fetcher.fetch(SimpleNamespace(url=old.source_url, title=old.title))
+
+
+def pending_recovery(limit):
+    stamp = q.now()
+    selected = []
+    seen = set()
+    with q.SessionLocal() as db:
+        markers = list(db.scalars(select(q.ScanCheckpoint).where(
+            or_(q.ScanCheckpoint.name.like("quality-miss:%"),
+                q.ScanCheckpoint.name.like("quality-conflict:%"))
+        ).order_by(q.ScanCheckpoint.completed_at.asc()).limit(500)))
+        for marker in markers:
+            key = marker.name.split(":", 1)[1]
+            if key in seen or db.get(q.ScanCheckpoint, "quality-recovered:" + key) or db.get(q.ScanCheckpoint, "quality-resolved:" + key):
+                continue
+            retry = db.get(q.ScanCheckpoint, "quality-retry:" + key)
+            if retry is not None:
+                last = retry.completed_at
+                if last.tzinfo is None:
+                    last = last.replace(tzinfo=timezone.utc)
+                if stamp - last < timedelta(minutes=45):
+                    continue
+            candidate = db.get(q.CandidateQueue, key)
+            if candidate is None or candidate.state not in {"DONE", "SCREENED"}:
+                continue
+            raw = q.unpack(candidate.payload)
+            seen.add(key)
+            selected.append((key, raw))
+    # Prefer current, urgent deadlines from the literal notice rather than an
+    # unreliable listing-preview date. Duplicates are handled by the pipeline.
+    selected.sort(key=lambda item: (
+        not firm_notice_conflict(item[1].title, item[1].description or "", stamp.date()),
+        explicit_submission_date(item[1].description or "") or stamp.date() + timedelta(days=365),
+    ))
+    return selected[:limit]
+
+
+def run_quality_recovery(limit=3, *, fetcher=None, analyze=None, save=None):
+    from app.queued_scanner import save_verified_outcome
+    fetcher = fetcher or DirectFetcher(limit=limit)
+    analyze = analyze or process_opportunity_candidate
+    save = save or save_verified_outcome
+    recovered = deferred = 0
+    for key, old in pending_recovery(limit):
+        q.record_checkpoint("quality-retry:" + key)
+        try:
+            raw = fresh_notice(old, fetcher)
+            if raw is None or not raw.description or len(raw.description) < 80:
+                raise ValueError("Current notice unavailable")
+            today = q.now().date()
+            deadline = explicit_submission_date(raw.description)
+            if explicit_closure(raw.description) or (deadline is not None and deadline < today):
+                q.record_checkpoint("quality-resolved:" + key)
+                log.info("Quality recovery closed_or_expired url=%s", display_url(old.source_url))
+                continue
+            # Recovery is intentionally stricter than ordinary ingestion:
+            # never reinstate a flagged tender with an unverified deadline.
+            if deadline is None:
+                raise ValueError("No unique explicit current submission deadline")
+            raw.deadline = deadline
+            result = analyze(raw, country_context=raw.country_context,
+                             force_reanalysis=True, require_verified=True)
+            if (result.status is not OpportunityProcessingStatus.VERIFIED
+                or result.analysis is None or result.analysis.deadline != deadline):
+                raise ValueError("Independent fresh assessment not verified")
+            disposition = save(raw, result)
+            q.record_checkpoint("quality-recovered:" + key)
+            recovered += 1
+            log.info("Quality recovery verified result=%s deadline=%s url=%s",
+                     disposition, deadline, display_url(raw.source_url))
+        except Exception as exc:
+            deferred += 1
+            log.warning("Quality recovery deferred type=%s url=%s",
+                        type(exc).__name__, display_url(old.source_url))
+    return recovered, deferred

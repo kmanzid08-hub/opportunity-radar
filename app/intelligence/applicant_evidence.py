@@ -10,17 +10,17 @@ import re
 
 TYPE_PHRASES = {
     "INDIVIDUAL": r"(?:individual consultants?|individuals?)",
-    "CONSULTING_FIRM": r"(?:(?:consulting|consultancy) )?firms?",
+    "CONSULTING_FIRM": r"(?:(?:external|independent|audit|auditing|accounting|consulting|consultancy|engineering|legal) )*firms?",
     "JOINT_VENTURE": r"(?:joint ventures?|jvs?)",
     "NGO": r"(?:ngos?|non-governmental organizations?)",
     "OTHER_ORGANIZATION": r"organizations?",
 }
 _TYPE = "(?:" + "|".join(TYPE_PHRASES.values()) + ")"
-_ACTOR = r"(?:(?:qualified|registered|eligible|a|an) )*" + _TYPE
+_ACTOR = r"(?:(?:qualified|registered|eligible|interested|licensed|experienced|independent|authorized|authorised|a|an)(?:,\s*|\s+(?:and\s+)?))*" + _TYPE
 _ACTORS = _ACTOR + r"(?:\s*(?:,\s*(?:and |or )?| and | or | & )" + _ACTOR + r")*"
 _GROUP = r"(?P<actors>" + _ACTORS + r")"
 _ACTION = (
-    r"(?:apply|bid|submit(?: (?:competitive )?(?:proposals?|applications?|bids?|expressions? of interest))?)"
+    r"(?:apply|bid|submit(?: (?:their )?(?:competitive |separate |technical and financial |separate technical and financial )?(?:proposals?|applications?|bids?|expressions? of interest))?)"
 )
 _PATTERNS = [
     r"(?:only )?"
@@ -28,7 +28,7 @@ _PATTERNS = [
     + r"(?: registered in [a-z]+(?: [a-z]+){0,3})? (?:may|can|are eligible to|are invited to) "
     + _ACTION,
     _GROUP + r" (?:are eligible|are invited)",
-    r"(?:[a-z]+(?: [a-z]+){0,5} )?invites? " + _GROUP + r" to " + _ACTION,
+    r"(?:[a-z0-9][a-z0-9&'() -]{0,100} )?invites? " + _GROUP + r" to " + _ACTION,
     r"eligible bidders must be " + _GROUP,
     r"applications are open only to " + _GROUP,
     _GROUP + r" only",

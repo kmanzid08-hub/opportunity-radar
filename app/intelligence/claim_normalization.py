@@ -69,6 +69,15 @@ def normalize_opportunity_claims(data: Any, schema_name: str) -> Any:
         # RESTRICTED without supported evidence must still fail closed in schema validation.
         data["bidder_eligibility"] = eligibility
 
+    # Country validation previously rejected a declared scope if all labels
+    # were cities or regions. Preserve recognized country names; otherwise
+    # leave geography UNKNOWN rather than inferring it from the buyer.
+    from app.intelligence.countries import normalize_countries
+    for field in ("delivery_countries", "eligibility_countries"):
+        values = data.get(field)
+        if isinstance(values, list) and all(isinstance(value, str) for value in values):
+            data[field] = normalize_countries(values, field=field)
+
     if data.get("geographic_scope") in {"SINGLE_COUNTRY", "MULTI_COUNTRY"}:
         if not data.get("delivery_countries"):
             data["geographic_scope"] = "UNKNOWN"

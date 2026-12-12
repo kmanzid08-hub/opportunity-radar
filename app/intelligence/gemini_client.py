@@ -352,7 +352,7 @@ class GeminiClient:
         # free-tier request falls through without network or data loss.
         from app.intelligence import free_api_fallback
         public_attempt_finished = None
-        if response_schema.__name__ in {"SourceAnalysis", "OpportunityAnalysis"}:
+        if free_api_fallback.is_public_schema(response_schema):
             if free_api_fallback.any_enabled():
                 try:
                     return free_api_fallback.generate_structured(
@@ -367,6 +367,7 @@ class GeminiClient:
         operation = {
             "SourceAnalysis": "source analysis",
             "OpportunityAnalysis": "opportunity analysis",
+            "NoticeSectionEvidence": "public notice section extraction",
             "CompanyMatch": "matching",
             "TriageResult": "triage",
             "RequirementExtraction": "requirement extraction",

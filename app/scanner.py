@@ -246,6 +246,8 @@ def save_opportunity(
 def refresh_duplicate_opportunity(
     opportunity_id: int,
     raw_opportunity: RawOpportunity,
+    *,
+    verified_deadline: date | None = None,
 ) -> None:
     """Refresh safe fields while retaining the canonical source URL."""
     with SessionLocal() as db:
@@ -261,7 +263,13 @@ def refresh_duplicate_opportunity(
         opportunity.last_seen_at = current_utc_time()
         if not opportunity.description and description:
             opportunity.description = str(description)
-        if opportunity.deadline is None and deadline is not None:
+        # Only a verified date from the same actual notice may replace an old
+        # date. A repost or guessed crawler date cannot overwrite it.
+        if verified_deadline is not None and raw_opportunity.source_url in {
+            opportunity.source_url, opportunity.original_source_url
+        }:
+            opportunity.deadline = verified_deadline
+        elif opportunity.deadline is None and deadline is not None:
             opportunity.deadline = deadline
         if not opportunity.organisation_name and organisation_name:
             opportunity.organisation_name = organisation_name
