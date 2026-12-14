@@ -1,5 +1,5 @@
 name: Daily tender scan
-# Watchdog heartbeat: not-triggered
+# Watchdog heartbeat: 2026-12-14T09:00:00Z
 # Production smoke check: safe provider diagnostics and bounded opportunity prompts.
 
 on:
