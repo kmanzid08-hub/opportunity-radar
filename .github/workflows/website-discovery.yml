@@ -1,4 +1,5 @@
 name: Website discovery
+# Watchdog heartbeat: not-triggered
 
 on:
   # Discover and retain newly found websites every Rwanda calendar day; monitor publisher announcements and PDF notices.
@@ -50,7 +51,8 @@ jobs:
       RETRY_FAILED_SOURCE_ANALYSES: "true"
       DISCOVERY_SHARDED: "true"
       AI_SHARED_PROVIDER_BUDGETS: "true"
-      FORCE_WEBSITE_DISCOVERY: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-discovery]')) }}
+      # Watchdog runs follow the normal durable two-hour shard checkpoints.
+      FORCE_WEBSITE_DISCOVERY: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-discovery]') && !contains(github.event.head_commit.message, '[watchdog]')) }}
 
     steps:
       - name: Check out AI-enabled application
