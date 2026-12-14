@@ -1,4 +1,5 @@
 name: Daily tender scan
+# Watchdog heartbeat: not-triggered
 # Production smoke check: safe provider diagnostics and bounded opportunity prompts.
 
 on:
@@ -44,21 +45,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RECOVERY_TRIGGER: ${{ github.event_name == 'workflow_run' || github.event_name == 'schedule' }}
+          WATCHDOG_TRIGGER: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[watchdog]') }}
         shell: bash
         run: |
           python3 - <<'PY'
           import os, json, urllib.request
           from datetime import datetime, timezone, timedelta
           should_run = True
-          if os.environ.get("RECOVERY_TRIGGER") == "true":
+          watchdog = os.environ.get("WATCHDOG_TRIGGER") == "true"
+          if os.environ.get("RECOVERY_TRIGGER") == "true" or watchdog:
               base = os.environ["GITHUB_API_URL"] + "/repos/" + os.environ["GITHUB_REPOSITORY"] + "/actions"
               headers = {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"}
               def fetch(path):
                   with urllib.request.urlopen(urllib.request.Request(base + path, headers=headers), timeout=15) as response:
                       return json.load(response)
               try:
-                  cutoff = datetime.now(timezone.utc) - timedelta(minutes=45)
-                  runs = fetch("/workflows/daily-tender-scan.yml/runs?status=success&per_page=15")["workflow_runs"]
+                  now = datetime.now(timezone.utc)
+                  cutoff = now.replace(minute=0, second=0, microsecond=0) if watchdog else now - timedelta(minutes=45)
+                  query = "branch=main&per_page=30" if watchdog else "status=success&per_page=15"
+                  runs = fetch("/workflows/daily-tender-scan.yml/runs?" + query)["workflow_runs"]
                   for run in runs:
                       if str(run["id"]) == os.environ["GITHUB_RUN_ID"]:
                           continue
@@ -67,7 +72,19 @@ jobs:
                           continue
                       jobs = fetch("/runs/" + str(run["id"]) + "/jobs?per_page=50")["jobs"]
                       for job in jobs:
-                          if job["name"] == "scan" and job["conclusion"] == "success" and job.get("completed_at"):
+                          if job["name"] != "scan":
+                              continue
+                          if watchdog:
+                              if job.get("status") in {"queued", "in_progress", "waiting", "pending"}:
+                                  should_run = False
+                                  break
+                              value = job.get("started_at")
+                              if value and job.get("conclusion") != "skipped":
+                                  started = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                                  if started >= cutoff:
+                                      should_run = False
+                                      break
+                          elif job["conclusion"] == "success" and job.get("completed_at"):
                               completed = datetime.fromisoformat(job["completed_at"].replace("Z", "+00:00"))
                               if completed >= cutoff:
                                   should_run = False
@@ -75,7 +92,11 @@ jobs:
                       if not should_run:
                           break
               except Exception as exc:
-                  print("Recovery gate could not check prior runs; allowing bounded recovery:", type(exc).__name__)
+                  if watchdog:
+                      should_run = False
+                      print("Watchdog gate could not verify scan history; suppressing duplicate risk:", type(exc).__name__)
+                  else:
+                      print("Recovery gate could not check prior runs; allowing bounded recovery:", type(exc).__name__)
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               output.write("should_run=" + str(should_run).lower() + "\n")
           print("Scan required:", should_run)
@@ -171,7 +192,7 @@ jobs:
           fi
 
       - name: Verify conservative classification repairs
-        run: python -m pytest -q tests/test_conservative_ai_normalization.py tests/test_ai_response_recovery_20261206.py tests/test_unverified_bidder_evidence_recovery.py tests/test_nvidia_structured_json_mode.py tests/test_ai_quota_refund.py tests/test_matching_diagnostics.py tests/test_crawler_navigation_and_ai_formats.py tests/test_durable_candidate_queue.py tests/test_company_matching_recovery.py tests/test_business_source_yield.py tests/test_opportunity_quality.py tests/test_ai_prompt_efficiency.py tests/test_notice_recovery_20261212.py tests/test_scan_reliability_20261212.py
+        run: python -m pytest -q tests/test_conservative_ai_normalization.py tests/test_ai_response_recovery_20261206.py tests/test_unverified_bidder_evidence_recovery.py tests/test_nvidia_structured_json_mode.py tests/test_ai_quota_refund.py tests/test_matching_diagnostics.py tests/test_crawler_navigation_and_ai_formats.py tests/test_durable_candidate_queue.py tests/test_company_matching_recovery.py tests/test_business_source_yield.py tests/test_opportunity_quality.py tests/test_ai_prompt_efficiency.py tests/test_notice_recovery_20261212.py tests/test_scan_reliability_20261212.py tests/test_hourly_recovery_20261214.py
 
       - name: Scan and qualify newly discovered opportunities with AI
         id: ingestion
