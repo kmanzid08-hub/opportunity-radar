@@ -16,12 +16,15 @@ _SUBMISSION = re.compile(
     r"deadline for (?:the )?submission(?: of (?:technical and financial proposals|proposals|bids|applications|quotations|tenders))?|"
     r"closing date for (?:submission of )?(?:bids|proposals|applications|tenders))"
     r"\s*[:\-]?\s*(?:is\s+|will be\s+|on\s+|by\s+|no later than\s+)?"
+    r"(?:(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\s*)?(?:the\s+)?"
     r"(?P<date>" + _DATE + r")\b", re.I
 )
 _SUBMIT_BY = re.compile(
-    r"\b(?:(?:bids|proposals|applications|quotations|tenders) (?:must|shall) be (?:received|submitted|delivered)"
+    r"\b(?:(?:bid submissions?|bids|proposals|applications|quotations|tenders)"
+    r"(?: with [^.!?;]{1,180}?)? (?:must|shall) be (?:received|submitted|delivered)"
     r"|(?:bidders|applicants|tenderers|consultants) (?:must|shall) submit (?:their )?(?:bids|proposals|applications|quotations|tenders))"
     r"(?:[^.!?;]{0,220}?)\b(?:by|no later than|not later than|before)\s*[:\-]?\s*"
+    r"(?:(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\s*)?(?:the\s+)?"
     r"(?P<date>" + _DATE + r")\b", re.I
 )
 _CLOSURE = re.compile(
@@ -160,3 +163,51 @@ def table_submission_dates(soup):
                 schedules.extend(dates)
             break
     return tuple(schedules)
+
+
+# Some publishers flatten a complete lot schedule into paragraphs instead
+# of an HTML table. Recognize only this explicit column order with complete,
+# sequentially numbered rows and two dated time columns. No headline dates.
+_FLAT_LOT_HEADER = re.compile(
+    r"\b(?:No\.?\s+)?Tender description\s+Tender Number\s+Bid security\s+"
+    r"Deadline for submission\s+Date and time of bid opening\b", re.I
+)
+_CLOCK = r"\d{1,2}:\d{2}(?:\s*(?:am|pm))?"
+_FLAT_LOT_ROW = re.compile(
+    r"\s*(?P<n>\d+)\s+(?P<description>.+?)\s+"
+    r"(?P<reference>[A-Za-z0-9][A-Za-z0-9./_-]{5,})\s+"
+    r"(?P<security>[\d,.]+)\s*(?:Frw|RWF)\s+"
+    r"(?P<deadline>" + _DATE + r")\s+" + _CLOCK + r"\s+"
+    r"(?P<opening>" + _DATE + r")\s+" + _CLOCK + r"(?=\s|$)", re.I
+)
+
+
+def flat_lot_submission_dates(text):
+    """Only accept a complete contiguous table followed by the numbered terms.
+
+    If any row is ambiguous or an extension appears, keep the record for
+    manual review rather than declaring it expired.
+    """
+    flat = " ".join((text or "").split())
+    header = _FLAT_LOT_HEADER.search(flat)
+    if header is None:
+        return ()
+    tail = flat[header.end():]
+    end = re.search(r"\b1\.\s+[^.!?;]{0,180}\binvites?\s+(?:eligible |interested )?bidders\b", tail, re.I)
+    if end is None:
+        return ()
+    block = tail[:end.start()]
+    if re.search(r"\b(?:extend(?:ed|s|ing)?|extension|amend(?:ed|ment)?|addendum|corrigendum|postpone(?:d|ment)?)\b", flat, re.I):
+        return ()
+    dates = []
+    position = 0
+    for row in _FLAT_LOT_ROW.finditer(block):
+        if block[position:row.start()].strip() or int(row.group("n")) != len(dates) + 1:
+            return ()
+        deadline = parse_date(row.group("deadline"))
+        opening = parse_date(row.group("opening"))
+        if deadline is None or opening is None or opening < deadline:
+            return ()
+        dates.append(deadline)
+        position = row.end()
+    return tuple(dates) if len(dates) >= 2 and not block[position:].strip() else ()
