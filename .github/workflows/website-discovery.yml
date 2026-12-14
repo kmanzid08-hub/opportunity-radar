@@ -1,5 +1,5 @@
 name: Website discovery
-# Watchdog heartbeat: 2026-12-14T18:00:00Z
+# Watchdog heartbeat: 2026-12-14T20:00:00Z
 
 on:
   # Discover and retain newly found websites every Rwanda calendar day; monitor publisher announcements and PDF notices.
