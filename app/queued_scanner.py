@@ -5,7 +5,7 @@ import os
 import logging
 import time
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from dataclasses import replace
 from zoneinfo import ZoneInfo
 
@@ -27,11 +27,48 @@ def enabled(name):
     return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def discovery_allowance(pending, *, heartbeat_due=False, forced=False):
+    """Return (new candidate target, publisher count, direct query count).
+    Targets apply at complete source boundaries; never drop a fetched notice.
+    A small periodic catch-up prevents an overloaded queue starving discovery.
+    """
+    if forced or pending < 18:
+        return (24, 16, 3)
+    if pending < 36:
+        return (12, 6, 1)
+    if heartbeat_due:
+        return (4, 1, 0)
+    return (0, 0, 0)
+
+
+def discovery_heartbeat_due(stamp=None):
+    stamp = stamp or q.now()
+    with q.SessionLocal() as db:
+        row = db.get(q.ScanCheckpoint, "backlog-discovery-heartbeat")
+        if row is None:
+            return True
+        last = row.completed_at
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    return stamp - last >= timedelta(hours=4)
+
+
 def discover(profiles):
     from app.scanner import approve_existing_sources, mark_expired_opportunities
     approve_existing_sources()
     mark_expired_opportunities()
     found = added = errors = 0
+    limited = enabled("BACKLOG_DISCOVERY_CONTROL")
+    allowance = max_sources = direct_limit = None
+    heartbeat = False
+    if limited:
+        pending = q.counts().get("PENDING", 0)
+        heartbeat = discovery_heartbeat_due()
+        forced = enabled("FORCE_JOB_BOARD_SCAN") or enabled("FORCE_FULL_JOB_BOARD_SCAN")
+        allowance, max_sources, direct_limit = discovery_allowance(
+            pending, heartbeat_due=heartbeat, forced=forced)
+        log.info("Discovery intake pending=%s target=%s source_limit=%s direct_limit=%s",
+                 pending, allowance, max_sources, direct_limit)
     local = datetime.now(timezone.utc).astimezone(ZoneInfo("Africa/Kigali"))
     if not enabled("SOURCE_SCAN_RECOVERY_ONLY") and (
         not enabled("HOURLY_SCAN_MODE") or enabled("FORCE_JOB_BOARD_SCAN") or q.job_board_due()
@@ -50,19 +87,25 @@ def discover(profiles):
         except Exception:
             errors += 1
             log.exception("Job-board discovery interrupted; queued notices retained")
-    if enabled("DIRECT_TENDER_DISCOVERY") and not enabled("SOURCE_SCAN_RECOVERY_ONLY"):
+    if (enabled("DIRECT_TENDER_DISCOVERY") and not enabled("SOURCE_SCAN_RECOVERY_ONLY")
+        and (not limited or (direct_limit and added < allowance))):
         from app.direct_tender_discovery import discover as discover_direct
         try:
-            direct_found, direct_added, direct_errors = discover_direct(profiles)
+            direct_found, direct_added, direct_errors = (discover_direct(profiles, limit=direct_limit) if limited else discover_direct(profiles))
             found += direct_found
             added += direct_added
             errors += direct_errors
         except Exception:
             errors += 1
             log.exception("Direct tender discovery interrupted; existing queue retained")
+    if limited and (not max_sources or added >= allowance):
+        log.info("Discretionary publisher discovery postponed pending intake target=%s added=%s", allowance, added)
+        return found, added, errors
     scanner = CompanyWebsiteScanner()
+    publisher_completed = 0
     try:
-        for batch in scanner.iter_source_batches():
+        batches = scanner.iter_source_batches(max_sources=max_sources) if limited else scanner.iter_source_batches()
+        for batch in batches:
             if not batch.crawl_succeeded:
                 errors += 1
                 continue
@@ -72,12 +115,19 @@ def discover(profiles):
                     added += q.enqueue(raw, profiles)
                 # Checkpoint only AFTER every candidate has been committed.
                 scanner.acknowledge_source(batch)
+                publisher_completed += 1
+                if limited and added >= allowance:
+                    # Complete and acknowledge the current source; later
+                    # sources remain due. Do not discard partial batches.
+                    break
             except Exception:
                 errors += 1
                 log.exception("Candidate persistence interrupted; source not acknowledged")
     except Exception:
         errors += 1
         log.exception("Publisher discovery interrupted")
+    if limited and publisher_completed:
+        q.record_checkpoint("backlog-discovery-heartbeat")
     return found, added, errors
 
 
@@ -118,7 +168,9 @@ def drain():
     # Existing provider budgets still gate each external API call.
     hard_cap = q.limit()
     adaptive = enabled("CANDIDATE_ADAPTIVE_BATCH")
-    target = min(12, hard_cap) if adaptive else hard_cap
+    pressure = enabled("BACKLOG_DISCOVERY_CONTROL")
+    initial_target = 18 if pressure and q.counts().get("PENDING", 0) >= 36 else 12
+    target = min(initial_target, hard_cap) if adaptive else hard_cap
     started = time.monotonic()
     healthy = 0
     quota_pauses = 0
@@ -173,7 +225,8 @@ def drain():
                     log.info("Quota recovery pause=%s seconds=62; other queued work resumes", quota_pauses)
                     time.sleep(62)
                     consecutive = 0
-                    healthy = 0
+                    if not pressure:
+                        healthy = 0
                     target = min(hard_cap, max(target, totals["attempted"] + 3))
             else:
                 if status in {"review", "rejected", "screened"} and firm_notice_conflict(raw.title, raw.description or "", q.now().date()):
@@ -185,7 +238,11 @@ def drain():
                 healthy += 1
         if adaptive:
             if consecutive:
-                healthy = 0
+                # One isolated provider deferral must not erase a successful
+                # batch's progress. Two consecutive failures still shrink
+                # the target and the existing three-failure breaker remains.
+                if not pressure or consecutive >= 2:
+                    healthy = 0
                 if consecutive >= 2:
                     target = min(target, totals["attempted"] + 3)
             elif healthy >= 6:

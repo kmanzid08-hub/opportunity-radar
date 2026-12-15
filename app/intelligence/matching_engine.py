@@ -352,6 +352,15 @@ def _persist_match(
             )
             db.add(record)
 
+        # An outage is not a new capability verdict. Retain the last
+        # successful assessment for audit and future recovery, but set the
+        # error marker so all currentness and feed checks fail closed.
+        if match is None and record.score is not None and record.explanation is not None:
+            record.error_reason = error_reason or "Company matching deferred."
+            record.matched_at = _utc_now()
+            db.commit()
+            return False
+
         record.minimum_score = profile.minimum_score
         record.qualifies_for_feed = qualifies
         record.match_fingerprint = fingerprint
