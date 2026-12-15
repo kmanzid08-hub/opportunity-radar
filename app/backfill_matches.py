@@ -77,6 +77,8 @@ def main() -> None:
 
         todo = []
         priority = {}
+        cooling_pairs = 0
+        outstanding_pairs = 0
         for opportunity in opportunities:
             analysis = analyses.get(opportunity.id)
             if (
@@ -90,8 +92,11 @@ def main() -> None:
                 record = existing_matches.get((profile.company_id, opportunity.id))
                 if record is not None and match_is_current(record, profile=profile, analysis=analysis):
                     continue
+                outstanding_pairs += 1
                 if retry_due(record, stamp):
                     needed.append(profile)
+                else:
+                    cooling_pairs += 1
             if needed:
                 # Revalidate previously positive matches and genuinely
                 # missing matches before low-value repeated assessments.
@@ -112,8 +117,8 @@ def main() -> None:
     separated = os.getenv("MATCH_PRIMARY_FIRST", "").lower() in {"1", "true", "yes", "on"}
     completed, errors = _process_batch(todo, limit=limit, profiles=profiles, defer_triage=separated)
     if separated:
-        if completed < len(todo) or errors:
-            log.info("Triage refresh postponed: incomplete matching remaining=%s errors=%s", len(todo) - completed, errors)
+        if completed < len(todo) or errors or cooling_pairs:
+            log.info("Triage refresh postponed: incomplete matching remaining=%s errors=%s cooling_pairs=%s outstanding_pairs_before=%s", len(todo) - completed, errors, cooling_pairs, outstanding_pairs)
         else:
             refresh_triage(profiles, limit=3)
 
