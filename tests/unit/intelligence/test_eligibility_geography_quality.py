@@ -115,7 +115,7 @@ def test_explicit_conflict_reaches_matcher_and_cannot_be_accepted_as_compatible(
 @pytest.mark.parametrize(
     "explicit, strength, expected",
     [
-        (True, "STRONG", "ERROR"),
+        (True, "STRONG", "MATCHED"),
         (True, "NOT_A_MATCH", "MATCHED"),
         (False, "STRONG", "MATCHED"),
     ],
@@ -144,8 +144,17 @@ def test_hard_conflict_feed_guard_without_unknown_rejection(
     with isolated_session_factory() as db:
         record = db.scalar(select(CompanyOpportunityMatch))
         assert record.qualifies_for_feed is (not explicit)
-        if expected == "ERROR":
-            assert record.error_reason and record.score is None
+        if explicit:
+            # A proven individual-only restriction is a valid negative decision,
+            # not a provider error or a positive capability assessment.
+            matcher.assert_not_called()
+            assert record.error_reason is None
+            assert record.score == 0
+            assert record.match_strength == "NOT_A_MATCH"
+            assert record.applicant_eligibility == "CONFLICT"
+            assert record.eligibility_concerns
+        else:
+            assert matcher.call_count == 1
 
 
 def test_analyzer_requires_a_supported_quote_not_invented_permissions():
@@ -411,14 +420,55 @@ def test_eligibility_change_rematches_a_stored_pair(
     ].qualifies_for_feed
     with isolated_session_factory() as db:
         record = db.scalar(select(AIOpportunityAnalysis))
+        previous_fingerprint = db.scalar(select(CompanyOpportunityMatch)).match_fingerprint
         record.analysis_data = _analysis(
             bidder_eligibility=eligibility(["INDIVIDUAL"])
         ).model_dump(mode="json")
         db.commit()
-    assert not matching_engine.match_verified_opportunity(
-        opportunity_id, matcher=matcher
-    )[0].qualifies_for_feed
+    excluded = matching_engine.match_verified_opportunity(opportunity_id, matcher=matcher)[0]
+    assert not excluded.qualifies_for_feed
+    assert excluded.match.score == 0
+    assert excluded.match.match_strength.value == "NOT_A_MATCH"
+    assert excluded.match.applicant_eligibility.value == "CONFLICT"
+    assert matcher.call_count == 1  # No private-data AI request is needed.
+    with isolated_session_factory() as db:
+        stored = db.scalar(select(CompanyOpportunityMatch))
+        assert stored.match_fingerprint != previous_fingerprint
+        assert not stored.qualifies_for_feed and stored.score == 0
+        assert stored.error_reason is None
+        # Removing the restriction invalidates the local exclusion as well.
+        record = db.scalar(select(AIOpportunityAnalysis))
+        record.analysis_data = _analysis().model_dump(mode="json")
+        db.commit()
+    refreshed = matching_engine.match_verified_opportunity(opportunity_id, matcher=matcher)[0]
     assert matcher.call_count == 2
+    assert refreshed.status.value == "MATCHED"
+    assert refreshed.match.applicant_eligibility.value == "UNKNOWN"
+
+
+def test_corrupted_cached_individual_only_match_is_replaced_locally(monkeypatch, isolated_session_factory):
+    _configure(monkeypatch, isolated_session_factory)
+    analysis = _analysis(bidder_eligibility=eligibility(["INDIVIDUAL"]))
+    opportunity_id, companies = _seed(isolated_session_factory, analysis=analysis)
+    matcher = Mock(return_value=_match(companies[0], score=95, strength="STRONG"))
+    first = matching_engine.match_verified_opportunity(opportunity_id, matcher=matcher)[0]
+    assert first.match.score == 0 and not first.qualifies_for_feed
+    with isolated_session_factory() as db:
+        row = db.scalar(select(CompanyOpportunityMatch))
+        row.score = 95
+        row.match_strength = "STRONG"
+        row.applicant_eligibility = "CONFIRMED"
+        row.qualifies_for_feed = True
+        db.commit()
+    repaired = matching_engine.match_verified_opportunity(opportunity_id, matcher=matcher)[0]
+    assert repaired.status.value == "MATCHED"
+    assert repaired.match.score == 0
+    assert repaired.match.applicant_eligibility.value == "CONFLICT"
+    assert not repaired.qualifies_for_feed
+    matcher.assert_not_called()
+    with isolated_session_factory() as db:
+        row = db.scalar(select(CompanyOpportunityMatch))
+        assert row.score == 0 and not row.qualifies_for_feed and row.error_reason is None
 
 
 
