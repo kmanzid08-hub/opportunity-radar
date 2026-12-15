@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from contextvars import ContextVar
 import logging
 import os
 import random
@@ -26,6 +27,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_TIMEOUT_SECONDS = 60.0
+_matching_model_preference = ContextVar("matching_model_preference", default=None)
+# Only known, explicitly configured Gemini Flash variants; no new provider.
+MATCH_RETRY_MODELS = frozenset({"gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"})
 
 StructuredResponse = TypeVar(
     "StructuredResponse",
@@ -37,9 +41,10 @@ ClientFactory = Callable[..., Any]
 class GeminiError(RuntimeError):
     """Base error raised by the Opportunity Radar Gemini boundary."""
 
-    def __init__(self, message: str, *, diagnostic: GeminiDiagnostic | None = None):
+    def __init__(self, message: str, *, diagnostic: GeminiDiagnostic | None = None, retry_reason: str | None = None):
         super().__init__(message)
         self.diagnostic = diagnostic
+        self.retry_reason = retry_reason
 
 
 class GeminiConfigurationError(GeminiError):
@@ -59,8 +64,9 @@ class GeminiResponseError(GeminiError):
         *,
         diagnostic: GeminiDiagnostic | None = None,
         validation_details: list[dict[str, str]] | None = None,
+        retry_reason: str | None = None,
     ):
-        super().__init__(message, diagnostic=diagnostic)
+        super().__init__(message, diagnostic=diagnostic, retry_reason=retry_reason)
         self.validation_details = validation_details or []
 
 
@@ -129,7 +135,7 @@ class GeminiClient:
         }.get(operation, "GENERATION")
 
     def _log_attempt_failure(
-        self, diagnostic: GeminiDiagnostic, operation: str, attempt: int, retrying: bool
+        self, diagnostic: GeminiDiagnostic, operation: str, attempt: int, retrying: bool, model: str | None = None
     ) -> None:
         logger.warning(
             "Gemini %s attempt %s/%s failed category=%s http_status=%s model=%s retryable=%s retrying=%s",
@@ -138,7 +144,7 @@ class GeminiClient:
             self.max_attempts,
             diagnostic.category,
             diagnostic.http_status if diagnostic.http_status is not None else "unknown",
-            safe_model_name(self.config.model, self.config.api_key),
+            safe_model_name(model or self.config.model, self.config.api_key),
             str(diagnostic.retryable).lower(),
             str(retrying).lower(),
         )
@@ -225,6 +231,13 @@ class GeminiClient:
                 exc.diagnostic or GeminiDiagnostic("UNKNOWN_PROVIDER_ERROR"), operation
             )
             raise
+        request_model = self.config.model
+        alternate = os.getenv("GEMINI_MATCH_RETRY_MODEL", "").strip() if operation == "matching" else ""
+        if alternate not in MATCH_RETRY_MODELS or alternate == request_model:
+            alternate = ""
+        preference = _matching_model_preference.get()
+        if alternate and preference and preference[:2] == (self.config.model, alternate) and preference[2] > time.monotonic():
+            request_model = alternate
         for attempt in range(1, self.max_attempts + 1):
             from app.beta_security import reserve_ai_attempt
 
@@ -234,7 +247,7 @@ class GeminiClient:
                 before_attempt()
             try:
                 result = sdk.models.generate_content(
-                    model=self.config.model,
+                    model=request_model,
                     contents=prompt,
                     config=config,
                 )
@@ -258,7 +271,12 @@ class GeminiClient:
                     and attempt < self.max_attempts
                     and (not use_backup or retry_initial_unavailable)
                 )
-                self._log_attempt_failure(diagnostic, operation, attempt, retrying)
+                self._log_attempt_failure(diagnostic, operation, attempt, retrying, model=request_model)
+                if retrying and diagnostic.category == "MODEL_UNAVAILABLE" and alternate and request_model != alternate:
+                    # Replace the ordinary 503 retry, not add a request or raise
+                    # the attempt budget. Same configured key and provider.
+                    request_model = alternate
+                    logger.info("Gemini matching retry using configured alternate Flash model=%s", request_model)
                 if use_backup and not retrying:
                     PROVIDER_CIRCUIT.record_failure(diagnostic)
                 if not retrying:
@@ -269,6 +287,8 @@ class GeminiClient:
                 delay = min(2.0, 2 ** (attempt - 1)) + max(0.0, min(0.25, jitter))
                 (self._sleep or time.sleep)(delay)
             else:
+                if alternate and request_model == alternate:
+                    _matching_model_preference.set((self.config.model, alternate, time.monotonic() + 300))
                 if backup_available:
                     PROVIDER_CIRCUIT.record_success()
                 usage = getattr(result, "usage_metadata", None)
@@ -352,6 +372,7 @@ class GeminiClient:
         # free-tier request falls through without network or data loss.
         from app.intelligence import free_api_fallback
         public_attempt_finished = None
+        community_retry_reason = None
         if free_api_fallback.is_public_schema(response_schema):
             if free_api_fallback.any_enabled():
                 try:
@@ -360,7 +381,8 @@ class GeminiClient:
                         system_instruction=system_instruction,
                         before_attempt=before_attempt,
                     )
-                except free_api_fallback.FreeAPIError:
+                except free_api_fallback.FreeAPIError as exc:
+                    community_retry_reason = getattr(exc, "retry_reason", None)
                     # Gemini then handles unsupported/over-budget evidence;
                     # OpenAI remains the last resort on provider outages.
                     public_attempt_finished = time.monotonic()
@@ -368,7 +390,7 @@ class GeminiClient:
         # budget. Exhaustion must not spill into Gemini/OpenAI capacity needed
         # by primary classification and private company matching.
         if free_api_fallback.is_public_schema(response_schema) and free_api_fallback.secondary_work_enabled():
-            raise GeminiResponseError("Secondary public work deferred; community capacity or response unavailable.")
+            raise GeminiResponseError("Secondary public work deferred; community capacity or response unavailable.", retry_reason=community_retry_reason)
         operation = {
             "SourceAnalysis": "source analysis",
             "OpportunityAnalysis": "opportunity analysis",
