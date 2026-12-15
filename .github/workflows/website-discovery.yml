@@ -7,6 +7,10 @@ on:
   schedule:
     - cron: "41 */2 * * *"
       timezone: "Africa/Kigali"
+  workflow_run:
+    workflows: ["Daily tender scan"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
   push:
     branches: [main]
@@ -19,9 +23,14 @@ concurrency:
   group: opportunity-radar-${{ github.workflow }}
   cancel-in-progress: false
 
+permissions:
+  contents: read
+  actions: read
+
 jobs:
   discover:
-    if: github.event_name != 'push' || contains(github.event.head_commit.message, '[run-discovery]')
+    # A scan initiated by discovery cannot recursively trigger discovery.
+    if: ${{ (github.event_name != 'push' || contains(github.event.head_commit.message, '[run-discovery]')) && (github.event_name != 'workflow_run' || (github.event.workflow_run.event != 'workflow_run' && (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -40,7 +49,7 @@ jobs:
       GROQ_FALLBACK_TPD: ${{ vars.GROQ_FALLBACK_TPD || '180000' }}
       NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
       NVIDIA_FALLBACK_ENABLED: ${{ vars.NVIDIA_FALLBACK_ENABLED || 'true' }}
-      NVIDIA_FALLBACK_MODEL: ${{ vars.NVIDIA_FALLBACK_MODEL || 'meta/muse-glimmer-30b' }}
+      NVIDIA_FALLBACK_MODEL: ${{ vars.NVIDIA_FALLBACK_MODEL || 'nvidia/nemotron-3.5-lightning-30b-a3b' }}
       NVIDIA_FALLBACK_RPM: ${{ vars.NVIDIA_FALLBACK_RPM || '32' }}
       NVIDIA_FALLBACK_TPM: ${{ vars.NVIDIA_FALLBACK_TPM || '40000' }}
       NVIDIA_FALLBACK_RPD: ${{ vars.NVIDIA_FALLBACK_RPD || '3000' }}
@@ -56,22 +65,80 @@ jobs:
       FORCE_WEBSITE_DISCOVERY: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-discovery]') && !contains(github.event.head_commit.message, '[watchdog]')) }}
 
     steps:
+      - name: Gate scan-triggered discovery recovery
+        id: discovery_gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request
+          from datetime import datetime, timezone, timedelta
+          should_run = True
+          if os.environ["GITHUB_EVENT_NAME"] == "workflow_run":
+              should_run = False
+              base = os.environ["GITHUB_API_URL"] + "/repos/" + os.environ["GITHUB_REPOSITORY"] + "/actions"
+              headers = {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"}
+              def fetch(path):
+                  with urllib.request.urlopen(urllib.request.Request(base + path, headers=headers), timeout=15) as response:
+                      return json.load(response)
+              def step_started(run_id, job_name, step_name, cutoff):
+                  jobs = fetch("/runs/" + str(run_id) + "/jobs?per_page=50")["jobs"]
+                  for job in jobs:
+                      if job["name"] != job_name:
+                          continue
+                      for step in job.get("steps", []):
+                          started = step.get("started_at")
+                          if step["name"] == step_name and started and step.get("conclusion") != "skipped":
+                              if datetime.fromisoformat(started.replace("Z", "+00:00")) >= cutoff:
+                                  return True
+                  return False
+              try:
+                  with open(os.environ["GITHUB_EVENT_PATH"]) as handle:
+                      upstream = json.load(handle)["workflow_run"]
+                  now = datetime.now(timezone.utc)
+                  slot = now.replace(hour=now.hour - now.hour % 2, minute=0, second=0, microsecond=0)
+                  cutoff = min(slot, now - timedelta(minutes=45))
+                  should_run = step_started(upstream["id"], "scan",
+                      "Scan and qualify newly discovered opportunities with AI", now - timedelta(minutes=60))
+                  if should_run:
+                      runs = fetch("/workflows/website-discovery.yml/runs?branch=main&per_page=30")["workflow_runs"]
+                      for run in runs:
+                          if str(run["id"]) == os.environ["GITHUB_RUN_ID"]:
+                              continue
+                          if datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00")) < cutoff:
+                              continue
+                          if step_started(run["id"], "discover",
+                              "Discover and AI-evaluate Rwanda publisher websites", cutoff):
+                              should_run = False
+                              break
+              except Exception as exc:
+                  should_run = False
+                  print("Discovery recovery history unavailable:", type(exc).__name__)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as handle:
+              handle.write("should_run=" + str(should_run).lower() + "\n")
+          print("Discovery required:", should_run)
+          PY
       - name: Check out AI-enabled application
+        if: steps.discovery_gate.outputs.should_run == 'true'
         uses: actions/checkout@v4
         with:
           ref: global-saas-development
           persist-credentials: false
 
       - name: Set up Python
+        if: steps.discovery_gate.outputs.should_run == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
 
       - name: Install dependencies
+        if: steps.discovery_gate.outputs.should_run == 'true'
         run: pip install -r requirements.txt
 
       - name: Verify source-discovery credentials
+        if: steps.discovery_gate.outputs.should_run == 'true'
         shell: bash
         run: |
           if [ -z "$DATABASE_URL" ] || [ -z "$BRAVE_API_KEY" ] || [ -z "$GEMINI_API_KEY" ]; then
@@ -80,9 +147,10 @@ jobs:
           fi
 
       - name: Discover and AI-evaluate Rwanda publisher websites
+        if: steps.discovery_gate.outputs.should_run == 'true'
         run: python -m app.scheduled_discovery
       - name: Save per-candidate discovery audit trail
-        if: always()
+        if: ${{ always() && steps.discovery_gate.outputs.should_run == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: source-discovery-diagnostics
