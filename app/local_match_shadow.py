@@ -10,16 +10,16 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from functools import lru_cache
 import logging
-from math import sqrt
+from math import sqrt, isfinite
 import os
 
-from sqlalchemy import DateTime, Float, Integer, String, select, or_
+from sqlalchemy import DateTime, Float, Integer, String, select, or_, inspect
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base, SessionLocal, engine
 from app.intelligence.eligibility import individual_only_conflict
 from app.intelligence.match_store import match_is_current
-from app.intelligence.matching_engine import build_match_fingerprint, load_active_company_profiles
+from app.intelligence.matching_engine import build_match_fingerprint, load_active_company_profiles, _match_from_record
 from app.intelligence.opportunity_pipeline import load_canonical_analyses, opportunity_quality_status, OpportunityProcessingStatus
 from app.models import CompanyOpportunityMatch, Opportunity
 
@@ -124,6 +124,8 @@ def local_assessment(profile, analysis, embed):
     if len(company_vectors) != len(left) or len(notice_vectors) != len(right):
         raise RuntimeError("Local model did not return complete vectors")
     values = [max(cosine(n, c) for c in company_vectors) for n in notice_vectors]
+    if not all(isfinite(value) for value in values):
+        return None, "REVIEW_REQUIRED"
     return round(sum(values)/len(values), 6), "UNVERIFIED"
 
 
@@ -135,6 +137,60 @@ def comparison_auc(rows):
         return None
     return round(sum((p > n) + 0.5*(p == n) for p in positives for n in negatives)
                  /(len(positives)*len(negatives)), 4)
+
+
+def ranking_metrics(rows):
+    """Diagnostic agreement with verified decisions, not independent accuracy.
+
+    Evaluate every labeled comparison in the selected population. Do not
+    fit or promote a threshold from these observations.
+    """
+    labeled = [(score,label) for score,label in rows
+               if label in {"VERIFIED_POSITIVE","VERIFIED_NEGATIVE"}]
+    available = [(score,label) for score,label in labeled if score is not None]
+    positives = sum(label == "VERIFIED_POSITIVE" for _,label in labeled)
+    k = positives
+    ranked = sorted(available,key=lambda pair:pair[0],reverse=True)
+    # Ties at the boundary receive fractional credit; ordering by DB id
+    # must not artificially inflate ranking quality.
+    if k and ranked:
+        size = min(k,len(ranked))
+        cutoff = ranked[size-1][0]
+        above = [(score,label) for score,label in ranked if score > cutoff]
+        tied = [(score,label) for score,label in ranked if score == cutoff]
+        hits = (sum(label == "VERIFIED_POSITIVE" for _,label in above)
+                + (size-len(above))*sum(label == "VERIFIED_POSITIVE" for _,label in tied)/len(tied))
+        precision = round(hits/size,4)
+        recall = round(hits/k,4)
+    else:
+        precision = recall = None
+    return {"labeled":len(labeled), "scored":len(available),
+            "positives":positives, "auc":comparison_auc(available),
+            "precision_at_positive_count":precision, "recall_at_positive_count":recall}
+
+
+def current_rankings(db, profiles, analyses):
+    """Use only same-company, exact current-fingerprint provisional results."""
+    if not profiles or not analyses or not inspect(db.get_bind()).has_table(LocalMatchShadow.__tablename__):
+        return {}
+    company = {p.company_id:p for p in profiles}
+    rows = db.scalars(select(LocalMatchShadow).where(
+        LocalMatchShadow.organization_id.in_(company),
+        LocalMatchShadow.opportunity_id.in_(analyses),
+        LocalMatchShadow.model_version == VERSION,
+        LocalMatchShadow.assessment == "UNVERIFIED",
+        LocalMatchShadow.similarity.is_not(None),
+    ))
+    result = {}
+    for row in rows:
+        p = company[row.organization_id]
+        analysis = analyses.get(row.opportunity_id)
+        if analysis is None or not isfinite(row.similarity):
+            continue
+        if row.match_fingerprint == build_match_fingerprint(
+            company_profile=p.profile, opportunity=analysis, minimum_score=p.minimum_score):
+            result[(row.organization_id,row.opportunity_id)] = row.similarity
+    return result
 
 
 def main():
@@ -167,14 +223,15 @@ def main():
                 fingerprint = build_match_fingerprint(company_profile=p.profile, opportunity=analysis,
                                                       minimum_score=p.minimum_score)
                 pair = (p, n.id, analysis, fingerprint)
-                if record is None or not match_is_current(record, profile=p, analysis=analysis):
+                if record is None or not match_is_current(record, profile=p, analysis=analysis) or _match_from_record(record) is None:
                     stale.append(pair + ("NEEDS_VERIFICATION",))
                 elif record.qualifies_for_feed:
                     positive.append(pair + ("VERIFIED_POSITIVE",))
                 else:
                     negative.append(pair + ("VERIFIED_NEGATIVE",))
-    # Balanced current comparison sample, prioritizing unresolved pairs.
-    selected = stale[:32] + positive[:16] + negative[:16]
+    # Evaluate the complete current labeled population for a small tenant set;
+    # bounded for larger deployments. Report coverage, not sample accuracy.
+    selected = stale[:64] + positive[:128] + negative[:256]
     if not selected:
         log.info("Local matching shadow: no verified notices")
         return
@@ -186,6 +243,7 @@ def main():
         return tuple(tuple(float(v) for v in vector) for vector in model.embed(list(units), batch_size=16))
 
     comparisons = []
+    by_company = {}
     count = unavailable = 0
     with SessionLocal() as db:
         for profile, opportunity_id, analysis, fingerprint, comparison in selected:
@@ -201,13 +259,18 @@ def main():
             row.comparison = comparison
             row.assessed_at = stamp
             comparisons.append((score, comparison))
+            by_company.setdefault(profile.company_id, []).append((score,comparison))
             count += 1
             unavailable += score is None
         db.commit()
     log.info("Local matching shadow evaluated=%s unresolved_sample=%s verified_positive_sample=%s "
              "verified_negative_sample=%s no_similarity=%s comparison_auc=%s; no feed decisions changed",
-             count, min(32,len(stale)), min(16,len(positive)), min(16,len(negative)),
+             count, min(64,len(stale)), min(128,len(positive)), min(256,len(negative)),
              unavailable, comparison_auc(comparisons))
+    log.info("Local matching population unresolved=%s positive=%s negative=%s comparison=%s",
+             len(stale),len(positive),len(negative),ranking_metrics(comparisons))
+    for company_id, rows in sorted(by_company.items()):
+        log.info("Local matching comparison company=%s metrics=%s",company_id,ranking_metrics(rows))
 
 
 if __name__ == "__main__":
