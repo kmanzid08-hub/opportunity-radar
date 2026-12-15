@@ -96,7 +96,7 @@ def analyze_opportunity(
     # Keep text order, paragraph boundaries, URLs and every substantive word.
     normalized_page = re.sub(r"[ \t]+", " ", page_content.replace("\r\n", "\n").replace("\r", "\n"))
     normalized_page = re.sub(r"\n{3,}", "\n\n", normalized_page).strip()
-    from app.intelligence.notice_sections import enabled as sectional_enabled, section_packet
+    from app.intelligence.notice_sections import enabled as sectional_enabled, section_packet, indexed_enabled
     from app.intelligence.notice_evidence import explicit_submission_date, explicit_closure
     from app.intelligence.schemas import AnalysisDecision, OpportunityType, OpportunityStatus
 
@@ -104,7 +104,10 @@ def analyze_opportunity(
     # A long public notice is expensive to send in full, particularly when
     # the smaller provider is the only one available. Extract its evidence
     # first, within the existing section limits; never truncate unique quotes.
-    sectional = sectional_enabled() and len(normalized_page) > min(MAX_OPPORTUNITY_CONTENT_CHARS, 12000)
+    # Moderately sized notices can be sent whole, with no invented or omitted
+    # excerpts. If their request cannot be served, fall back to indexed spans.
+    whole_notice_limit = 22000 if indexed_enabled() else 12000
+    sectional = sectional_enabled() and len(normalized_page) > min(MAX_OPPORTUNITY_CONTENT_CHARS, whole_notice_limit)
     supplied_page = section_packet(normalized_page, gemini) if sectional else _bounded_page_content(normalized_page)
     observed = list(dict.fromkeys(outgoing_links or []))
     if sectional_enabled():

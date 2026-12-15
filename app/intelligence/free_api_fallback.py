@@ -557,6 +557,9 @@ def _instance_contract(schema):
 def _completion_budget(config, response_schema, prompt, system, schema_text):
     if response_schema is None:
         return 1200
+    if response_schema.__name__ == "NoticeSectionSelection":
+        # Integer source addresses are much smaller than reproduced quotations.
+        return 400
     if response_schema.__name__ == "NoticeSectionEvidence":
         # Short verbatim quote extraction has a smaller output contract than
         # a full opportunity. A truncated answer is still rejected below.
@@ -609,7 +612,7 @@ def _structured_route(configs, prompt, system_instruction, response_schema):
     Keep the original rotation for other schemas and mid-sized requests.
     """
     ordered = _ordered_configs(configs)
-    if response_schema.__name__ not in {"OpportunityAnalysis", "NoticeSectionEvidence"}:
+    if response_schema.__name__ not in {"OpportunityAnalysis", "NoticeSectionEvidence", "NoticeSectionSelection"}:
         return ordered
     plans = {c.name: _request_plan(c, prompt, system_instruction, response_schema)[3] for c in ordered}
     def preference(c):
@@ -800,7 +803,7 @@ def _attempt(
 def is_public_schema(response_schema):
     if response_schema.__name__ in {"SourceAnalysis", "OpportunityAnalysis"}:
         return True
-    if response_schema.__name__ == "NoticeSectionEvidence":
+    if response_schema.__name__ in {"NoticeSectionEvidence", "NoticeSectionSelection"}:
         from app.intelligence.notice_sections import enabled
         return enabled()
     return False

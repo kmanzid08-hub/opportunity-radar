@@ -268,9 +268,10 @@ def load_active_company_profiles(
 
 def _match_from_record(
     record: CompanyOpportunityMatch,
+    *, allow_historical: bool = False,
 ) -> CompanyMatch | None:
     if (
-        record.error_reason is not None
+        (record.error_reason is not None and not allow_historical)
         or record.score is None
         or record.match_strength is None
         or record.explanation is None
@@ -315,6 +316,59 @@ def _cached_match(
         if match is None:
             return None
         return match, record.qualifies_for_feed
+
+
+
+def recover_unchanged_match(*, profile: CompanyProfileInput, opportunity_id: int,
+                            opportunity: OpportunityAnalysis, fingerprint: str):
+    """Restore a previously validated decision only for identical full inputs.
+
+    A transient provider outage is not a new assessment. A changed profile,
+    tender, threshold, or invalid historic result must still be assessed.
+    This never promotes a similarity score or relaxes applicant eligibility.
+    """
+    transient = {
+        "Company matching deferred: MODEL_UNAVAILABLE",
+        "Company matching deferred: QUOTA_EXCEEDED",
+        "Company matching deferred: RATE_LIMIT",
+        "Company matching deferred: TIMEOUT",
+        "Company matching deferred: NETWORK_ERROR",
+    }
+    expected = build_match_fingerprint(
+        company_profile=profile.profile, opportunity=opportunity,
+        minimum_score=profile.minimum_score,
+    )
+    if fingerprint != expected:
+        return None
+    with SessionLocal() as db:
+        record = db.scalar(select(CompanyOpportunityMatch).where(
+            CompanyOpportunityMatch.organization_id == profile.company_id,
+            CompanyOpportunityMatch.opportunity_id == opportunity_id,
+            CompanyOpportunityMatch.match_fingerprint == expected,
+        ).with_for_update())
+        if record is None or record.error_reason not in transient or record.minimum_score != profile.minimum_score:
+            return None
+        match = _match_from_record(record, allow_historical=True)
+        if match is None or match.company_id != profile.company_id:
+            return None
+        try:
+            from app.intelligence.gap_evidence import normalize_match_gaps
+            validate_match_eligibility(match, opportunity)
+            checked = normalize_match_gaps(apply_match_eligibility(match, opportunity), profile.profile)
+        except (TypeError, ValueError):
+            return None
+        qualifies = (checked.score >= profile.minimum_score
+                     and checked.match_strength is not MatchStrength.NOT_A_MATCH
+                     and checked.applicant_eligibility is not EvidenceStatus.CONFLICT)
+        # If applying the current local rules changes anything, abstain.
+        if checked != match or qualifies != record.qualifies_for_feed:
+            return None
+        record.error_reason = None
+        record.matched_at = _utc_now()
+        db.commit()
+        log.info("Identical-input historical match restored company=%s opportunity=%s",
+                 profile.company_id, opportunity_id)
+        return checked, qualifies
 
 
 def _persist_match(
@@ -420,6 +474,9 @@ def match_verified_opportunity(
             opportunity_id=opportunity_id,
             fingerprint=fingerprint,
         )
+        if cached is None and os.getenv("MATCH_RECOVER_IDENTICAL", "").lower() in {"1","true","yes","on"}:
+            cached = recover_unchanged_match(profile=profile, opportunity_id=opportunity_id,
+                                             opportunity=opportunity, fingerprint=fingerprint)
         if cached is not None:
             match, qualifies = cached
             outcomes.append(

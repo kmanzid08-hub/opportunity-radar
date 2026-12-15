@@ -289,6 +289,8 @@ def run_queued_scan():
     q.ensure_queue()
     if enabled("TYPED_QUEUE_RECOVERY"):
         log.info("Legacy queue retry migration rescheduled=%s", q.recover_legacy_deferrals())
+    if enabled("SOURCE_INDEXED_EXTRACTION"):
+        log.info("Indexed evidence retry migration rescheduled=%s", q.recover_indexed_deferrals())
     profiles = load_active_company_profiles(None)
     if enabled("QUEUE_PROCESS_ONLY"):
         found, added, discovery_errors = 0, 0, 0

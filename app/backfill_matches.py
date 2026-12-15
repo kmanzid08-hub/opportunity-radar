@@ -75,6 +75,10 @@ def main() -> None:
             )
         }
 
+        ranks = {}
+        if os.getenv("MATCH_LOCAL_PRIORITY", "").lower() in {"1","true","yes","on"}:
+            from app.local_match_shadow import current_rankings
+            ranks = current_rankings(db, profiles, analyses)
         todo = []
         priority = {}
         cooling_pairs = 0
@@ -105,7 +109,11 @@ def main() -> None:
                     for p in needed
                 )
                 missing = any((p.company_id, opportunity.id) not in existing_matches for p in needed)
-                priority[opportunity.id] = (not prior_positive, not missing)
+                # Deadline-sensitive recovery remains first; local similarity
+                # orders work only within the same urgency and history band.
+                urgent = opportunity.deadline is not None and opportunity.deadline <= today + timedelta(days=2)
+                rank = max((ranks.get((p.company_id, opportunity.id), -2.0) for p in needed),default=-2.0)
+                priority[opportunity.id] = (not prior_positive, not missing, not urgent, -rank)
                 todo.append((opportunity.id, needed))
         todo.sort(key=lambda item: priority[item[0]])
 
@@ -114,6 +122,7 @@ def main() -> None:
         "%s verified notices needing matching; processing up to %s",
         len(profiles), len(opportunities), len(todo), limit,
     )
+    log.info("Local provisional rankings available=%s; used for retry priority only",len(ranks))
     separated = os.getenv("MATCH_PRIMARY_FIRST", "").lower() in {"1", "true", "yes", "on"}
     completed, errors = _process_batch(todo, limit=limit, profiles=profiles, defer_triage=separated)
     if separated:

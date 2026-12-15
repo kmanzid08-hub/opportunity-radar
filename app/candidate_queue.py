@@ -254,6 +254,30 @@ def pending_diagnostics(stamp=None):
             "next_due": next_due.isoformat() if next_due else None}
 
 
+def recover_indexed_deferrals(*, limit=24):
+    """Revisit the old quotation failures once after source-address rollout."""
+    stamp = now()
+    marker = "retry-policy-v3-indexed-evidence"
+    with SessionLocal() as db:
+        if db.get(ScanCheckpoint, marker) is not None:
+            return 0
+        rows = list(db.scalars(select(CandidateQueue).where(
+            CandidateQueue.state == "PENDING",
+            CandidateQueue.last_error == "unsupported_quote",
+            CandidateQueue.next_attempt_at > stamp,
+        ).order_by(CandidateQueue.priority.desc(), CandidateQueue.created_at.asc())
+        .limit(max(0,min(24,limit))).with_for_update(skip_locked=True)))
+        for row in rows:
+            row.next_attempt_at = stamp
+        db.add(ScanCheckpoint(name=marker, completed_at=stamp))
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            return 0
+        return len(rows)
+
+
 def recover_legacy_deferrals(*, limit=15):
     """One bounded migration pass for previously untyped failures.
 

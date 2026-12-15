@@ -395,6 +395,7 @@ class GeminiClient:
             "SourceAnalysis": "source analysis",
             "OpportunityAnalysis": "opportunity analysis",
             "NoticeSectionEvidence": "public notice section extraction",
+            "NoticeSectionSelection": "public notice section extraction",
             "CompanyMatch": "matching",
             "TriageResult": "triage",
             "RequirementExtraction": "requirement extraction",
