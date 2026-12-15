@@ -276,7 +276,8 @@ def test_one_company_failure_does_not_stop_other_matching(
                 )
             ).all()
         )
-    assert matches[0].error_reason == "Gemini company matching failed."
+    assert matches[0].error_reason == "Company matching deferred: RuntimeError"
+    assert not matches[0].qualifies_for_feed
     assert matches[1].score == 88
     assert matches[1].qualifies_for_feed is True
 
