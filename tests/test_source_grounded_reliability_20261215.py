@@ -31,6 +31,7 @@ def setup_providers(monkeypatch, bodies):
           for n in ("nvidia","groq")]
     monkeypatch.setenv("SECTIONAL_NOTICE_ANALYSIS","true")
     monkeypatch.delenv("AI_SECONDARY_BUDGET",raising=False)
+    monkeypatch.setattr(f,"any_enabled",lambda:True)
     monkeypatch.setattr(f,"enabled_configs",lambda:cfgs)
     monkeypatch.setattr(f,"_structured_route",lambda *args:cfgs)
     monkeypatch.setattr(f,"_get_budget",lambda c:f.RequestBudget(c))
