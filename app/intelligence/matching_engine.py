@@ -15,7 +15,10 @@ from app.database import SessionLocal
 from app.company_profiles import CompanyIntelligence
 from app.intelligence.company_matcher import match_company_to_opportunity
 from app.intelligence.countries import normalize_country
-from app.intelligence.eligibility import validate_match_eligibility, apply_match_eligibility
+from app.intelligence.eligibility import (
+    validate_match_eligibility, apply_match_eligibility,
+    applicant_eligibility_state, individual_only_conflict, applicant_eligibility_statement,
+)
 from app.intelligence.opportunity_pipeline import (
     load_canonical_analyses,
     OpportunityProcessingStatus,
@@ -478,6 +481,28 @@ def match_verified_opportunity(
             cached = recover_unchanged_match(profile=profile, opportunity_id=opportunity_id,
                                              opportunity=opportunity, fingerprint=fingerprint)
         if cached is not None:
+            # A matching fingerprint alone cannot authorize a stale or inconsistent
+            # stored decision. Recheck the current deterministic eligibility policy
+            # and feed threshold before reusing either a cache or recovered result.
+            candidate, stored_qualifies = cached
+            try:
+                validate_match_eligibility(candidate, opportunity)
+                state = applicant_eligibility_state(opportunity)
+                expected_qualifies = (
+                    candidate.score >= profile.minimum_score
+                    and candidate.match_strength is not MatchStrength.NOT_A_MATCH
+                    and state is not EvidenceStatus.CONFLICT
+                )
+                if (
+                    candidate.company_id != profile.company_id
+                    or candidate.applicant_eligibility is not state
+                    or stored_qualifies != expected_qualifies
+                    or (individual_only_conflict(opportunity) and candidate.score != 0)
+                ):
+                    cached = None
+            except (TypeError, ValueError):
+                cached = None
+        if cached is not None:
             match, qualifies = cached
             outcomes.append(
                 CompanyMatchOutcome(
@@ -490,7 +515,6 @@ def match_verified_opportunity(
             continue
 
         try:
-            from app.intelligence.eligibility import individual_only_conflict, applicant_eligibility_statement
             if individual_only_conflict(opportunity):
                 # Only an explicit, validated individual-only constraint is
                 # sufficient for a deterministic exclusion. No speculative
