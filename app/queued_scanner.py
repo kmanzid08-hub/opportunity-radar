@@ -123,6 +123,7 @@ def drain():
     healthy = 0
     quota_pauses = 0
     from app.intelligence.free_api_fallback import reset_minute_deferral, minute_deferral_seen
+    from app.intelligence.notice_sections import reset_section_progress, section_progress
     while totals["attempted"] < target:
         if adaptive and time.monotonic() - started >= 600:
             log.info("Queue reached ten-minute processing budget")
@@ -135,6 +136,7 @@ def drain():
         source_totals = by_source[raw.source_name]
         source_totals["attempted"] += 1
         reset_minute_deferral()
+        reset_section_progress()
         try:
             # Keep a deterministic audit sample in the ordinary AI path.
             # This is a business-only pipeline, not an employment service.
@@ -151,10 +153,15 @@ def drain():
             log.exception("Candidate processing exception key=%s", key[:12])
         else:
             if status == "retry":
-                q.finish(key, token, error="classification_unavailable", attempts=attempts)
+                advanced = section_progress() > 0
+                q.finish(key, token, error="classification_unavailable", attempts=attempts, progress=advanced)
                 totals["deferred"] += 1
                 source_totals["deferred"] += 1
-                consecutive += 1
+                if advanced:
+                    log.info("Candidate retained with new verified sections=%s", section_progress())
+                    consecutive = 0
+                else:
+                    consecutive += 1
                 # Wait only after an observed minute-window exhaustion, with
                 # no quota increases and at most two pauses per scan.
                 if (
@@ -179,7 +186,8 @@ def drain():
         if adaptive:
             if consecutive:
                 healthy = 0
-                target = min(target, totals["attempted"] + 3)
+                if consecutive >= 2:
+                    target = min(target, totals["attempted"] + 3)
             elif healthy >= 6:
                 target = min(hard_cap, target + 6)
                 healthy = 0
@@ -195,14 +203,6 @@ def drain():
 def run_queued_scan():
     q.ensure_queue()
     profiles = load_active_company_profiles(None)
-    if enabled("QUALITY_RECOVERY"):
-        from app.quality_recovery import run_quality_recovery, run_positive_rechecks
-        # Revalidate formerly qualified assignments before unrelated public
-        # disagreements consume the bounded recovery budget.
-        restored, deferred_positive = run_positive_rechecks([p.company_id for p in profiles], limit=3)
-        log.info("Previously positive rechecks restored=%s deferred=%s", restored, deferred_positive)
-        recovered, deferred_recovery = run_quality_recovery(limit=3)
-        log.info("Pre-scan recovery recovered=%s deferred=%s", recovered, deferred_recovery)
     if enabled("QUEUE_PROCESS_ONLY"):
         found, added, discovery_errors = 0, 0, 0
     else:
@@ -211,7 +211,22 @@ def run_queued_scan():
     log.info("Queue discovery found=%s enqueued=%s errors=%s", found, added, discovery_errors)
     totals = drain()
     log.info("Queue processing %s", totals)
-    log.info("Queue outstanding states=%s", q.counts())
+    outstanding = q.counts()
+    log.info("Queue outstanding states=%s", outstanding)
+    if enabled("QUALITY_RECOVERY"):
+        from app.quality_recovery import run_quality_recovery, run_positive_rechecks
+        from app.intelligence.free_api_fallback import secondary_work
+        # Primary classification runs first. Still allow one high-priority
+        # previously positive recheck and small generic review when capacity
+        # permits. No secondary call can bypass the shared daily cap.
+        with secondary_work():
+            restored, deferred_positive = run_positive_rechecks([p.company_id for p in profiles], limit=1)
+            log.info("Previously positive rechecks restored=%s deferred=%s", restored, deferred_positive)
+            if outstanding.get("PENDING", 0) <= 12:
+                recovered, deferred_recovery = run_quality_recovery(limit=1)
+                log.info("Post-scan recovery recovered=%s deferred=%s", recovered, deferred_recovery)
+            else:
+                log.info("Generic recovery postponed: primary pending=%s", outstanding.get("PENDING", 0))
     # Matching is independently retried by the existing backfill workflow.
     # Deferred classifications remain explicit; never count them as successes.
     if discovery_errors or totals["errors"] or totals["deferred"]:
