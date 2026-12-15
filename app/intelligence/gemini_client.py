@@ -433,7 +433,9 @@ class GeminiClient:
                             system_instruction=system_instruction,
                             before_attempt=before_attempt,
                         )
-                    except free_api_fallback.FreeAPIError:
+                    except free_api_fallback.FreeAPIError as fallback_error:
+                        if free_api_fallback.is_public_schema(response_schema):
+                            community_retry_reason = fallback_error.retry_reason or community_retry_reason
                         logger.info(
                             "Community API exhausted or unavailable for %s",
                             self._stage(operation),
@@ -454,8 +456,10 @@ class GeminiClient:
                     except openai_fallback.OpenAIFallbackError:
                         raise GeminiAPIError(
                             "Both Gemini and OpenAI backup are unavailable.",
-                            diagnostic=exc.diagnostic,
+                            diagnostic=exc.diagnostic, retry_reason=community_retry_reason,
                         ) from None
+            if community_retry_reason:
+                exc.retry_reason = community_retry_reason
             raise
 
         try:
