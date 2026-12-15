@@ -5,7 +5,7 @@ name: Daily tender scan
 on:
   schedule:
     # UTC triggers at minutes 7, 27, 47 (same minute offsets in Kigali).
-    # Gate every trigger against recent completed production scans.
+    # Gate automatic triggers against actual recent ingestion starts.
     - cron: "7 * * * *"
     - cron: "27 * * * *"
     - cron: "47 * * * *"
@@ -52,8 +52,9 @@ jobs:
           import os, json, urllib.request
           from datetime import datetime, timezone, timedelta
           should_run = True
-          watchdog = os.environ.get("WATCHDOG_TRIGGER") == "true"
-          if os.environ.get("RECOVERY_TRIGGER") == "true" or watchdog:
+          automatic = (os.environ.get("RECOVERY_TRIGGER") == "true" or
+                       os.environ.get("WATCHDOG_TRIGGER") == "true")
+          if automatic:
               base = os.environ["GITHUB_API_URL"] + "/repos/" + os.environ["GITHUB_REPOSITORY"] + "/actions"
               headers = {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"}
               def fetch(path):
@@ -61,9 +62,12 @@ jobs:
                       return json.load(response)
               try:
                   now = datetime.now(timezone.utc)
-                  cutoff = now.replace(minute=0, second=0, microsecond=0) if watchdog else now - timedelta(minutes=45)
-                  query = "branch=main&per_page=30" if watchdog else "status=success&per_page=15"
-                  runs = fetch("/workflows/daily-tender-scan.yml/runs?" + query)["workflow_runs"]
+                  # Count actual ingestion, including a partially completed
+                  # scan. A red conclusion caused by retained deferrals must
+                  # not launch another scan every twenty minutes.
+                  cutoff = min(now.replace(minute=0, second=0, microsecond=0),
+                               now - timedelta(minutes=30))
+                  runs = fetch("/workflows/daily-tender-scan.yml/runs?branch=main&per_page=30")["workflow_runs"]
                   for run in runs:
                       if str(run["id"]) == os.environ["GITHUB_RUN_ID"]:
                           continue
@@ -74,29 +78,25 @@ jobs:
                       for job in jobs:
                           if job["name"] != "scan":
                               continue
-                          if watchdog:
-                              if job.get("status") in {"queued", "in_progress", "waiting", "pending"}:
-                                  should_run = False
-                                  break
-                              value = job.get("started_at")
-                              if value and job.get("conclusion") != "skipped":
-                                  started = datetime.fromisoformat(value.replace("Z", "+00:00"))
-                                  if started >= cutoff:
+                          if job.get("status") == "in_progress":
+                              should_run = False
+                              break
+                          for step in job.get("steps", []):
+                              if step["name"] != "Scan and qualify newly discovered opportunities with AI":
+                                  continue
+                              started = step.get("started_at")
+                              if started and step.get("conclusion") != "skipped":
+                                  when = datetime.fromisoformat(started.replace("Z", "+00:00"))
+                                  if when >= cutoff:
                                       should_run = False
                                       break
-                          elif job["conclusion"] == "success" and job.get("completed_at"):
-                              completed = datetime.fromisoformat(job["completed_at"].replace("Z", "+00:00"))
-                              if completed >= cutoff:
-                                  should_run = False
-                                  break
+                          if not should_run:
+                              break
                       if not should_run:
                           break
               except Exception as exc:
-                  if watchdog:
-                      should_run = False
-                      print("Watchdog gate could not verify scan history; suppressing duplicate risk:", type(exc).__name__)
-                  else:
-                      print("Recovery gate could not check prior runs; allowing bounded recovery:", type(exc).__name__)
+                  should_run = False
+                  print("Automatic scan history unavailable; refusing duplicate risk:", type(exc).__name__)
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               output.write("should_run=" + str(should_run).lower() + "\n")
           print("Scan required:", should_run)
@@ -192,7 +192,17 @@ jobs:
           fi
 
       - name: Verify conservative classification repairs
-        run: python -m pytest -q tests/test_conservative_ai_normalization.py tests/test_ai_response_recovery_20261206.py tests/test_unverified_bidder_evidence_recovery.py tests/test_nvidia_structured_json_mode.py tests/test_ai_quota_refund.py tests/test_matching_diagnostics.py tests/test_crawler_navigation_and_ai_formats.py tests/test_durable_candidate_queue.py tests/test_company_matching_recovery.py tests/test_business_source_yield.py tests/test_opportunity_quality.py tests/test_ai_prompt_efficiency.py tests/test_notice_recovery_20261212.py tests/test_scan_reliability_20261212.py tests/test_hourly_recovery_20261214.py
+        env:
+          DATABASE_URL: sqlite:///./production-regression-test.db
+          APP_ENV: test
+          AI_SHARED_PROVIDER_BUDGETS: 'false'
+          AI_SECONDARY_BUDGET: 'false'
+          GROQ_API_KEY: ''
+          NVIDIA_API_KEY: ''
+          GEMINI_API_KEY: ''
+          OPENAI_API_KEY: ''
+          BRAVE_API_KEY: ''
+        run: python -m pytest -q tests/test_conservative_ai_normalization.py tests/test_ai_response_recovery_20261206.py tests/test_unverified_bidder_evidence_recovery.py tests/test_nvidia_structured_json_mode.py tests/test_ai_quota_refund.py tests/test_matching_diagnostics.py tests/test_crawler_navigation_and_ai_formats.py tests/test_durable_candidate_queue.py tests/test_company_matching_recovery.py tests/test_business_source_yield.py tests/test_opportunity_quality.py tests/test_ai_prompt_efficiency.py tests/test_notice_recovery_20261212.py tests/test_scan_reliability_20261212.py tests/test_hourly_recovery_20261214.py tests/test_priority_throughput_20261215.py
 
       - name: Scan and qualify newly discovered opportunities with AI
         id: ingestion
