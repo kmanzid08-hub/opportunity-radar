@@ -26,6 +26,60 @@ from sqlalchemy import select, text
 logger = logging.getLogger(__name__)
 ResponseModel = TypeVar("ResponseModel", bound=BaseModel)
 _minute_deferral: ContextVar[bool] = ContextVar("ai_minute_deferral", default=False)
+_budget_denial: ContextVar[tuple[str, float] | None] = ContextVar("ai_budget_denial", default=None)
+
+
+def _note_budget_denial(reason: str, wait_seconds: float = 0.0):
+    _budget_denial.set((reason, wait_seconds))
+    if reason in {"local_minute", "shared_minute"}:
+        _minute_deferral.set(True)
+
+
+@dataclass
+class PrimaryQuotaPacer:
+    """Bounded, per-scan wait allowance; never changes a provider quota."""
+
+    deadline: float
+    max_wait_seconds: float
+    clock: Callable[[], float]
+    sleep: Callable[[float], None]
+    waited_seconds: float = 0.0
+    pauses: int = 0
+    recovered: int = 0
+
+    def wait_until(self, ready_at: float, provider: str, reason: str) -> bool:
+        delay = max(0.0, ready_at - self.clock())
+        # Leave time for another bounded provider request. Only preflight
+        # minute-window denials are eligible for a pacing wait.
+        if (self.clock() + delay + 45 > self.deadline
+                or self.waited_seconds + delay > self.max_wait_seconds):
+            logger.info("AI quota pacing stopped provider=%s reason=scan_wait_budget", provider)
+            return False
+        if delay:
+            logger.info("AI quota pacing provider=%s reason=%s wait_seconds=%.1f", provider, reason, delay)
+            self.sleep(delay)
+            self.waited_seconds += delay
+            self.pauses += 1
+        return True
+
+
+_primary_pacer: ContextVar[PrimaryQuotaPacer | None] = ContextVar("ai_primary_pacer", default=None)
+
+
+@contextmanager
+def pace_primary_requests(*, deadline, max_wait_seconds=300, clock=None, sleep=None):
+    """Enable pacing only during a background primary queue drain."""
+    pacer = PrimaryQuotaPacer(deadline, max_wait_seconds,
+                             clock or time.monotonic, sleep or time.sleep)
+    token = _primary_pacer.set(pacer)
+    try:
+        yield pacer
+    finally:
+        _primary_pacer.reset(token)
+
+
+def primary_pacing_enabled():
+    return _primary_pacer.get() is not None
 
 
 _secondary_work: ContextVar[bool] = ContextVar("ai_secondary_work", default=False)
@@ -71,6 +125,20 @@ PROVIDERS = {
 
 class FreeAPIError(RuntimeError):
     """Safe error indicating no usable, schema-valid free backup response."""
+
+
+class FreeAPIBudgetDeferred(FreeAPIError):
+    """A reservation was denied before any provider request was sent."""
+
+    def __init__(self, message, *, reason, wait_seconds=0.0):
+        super().__init__(message)
+        self.reason = reason
+        self.wait_seconds = wait_seconds
+
+
+def _budget_error(message, fallback):
+    reason, wait = _budget_denial.get() or (fallback, 0.0)
+    return FreeAPIBudgetDeferred(message, reason=reason, wait_seconds=wait)
 
 
 def _enabled(prefix: str, environ: Mapping[str, str] | None = None) -> bool:
@@ -152,23 +220,30 @@ class RequestBudget:
         with self._lock:
             now = self.clock()
             if now < self._disabled_until:
+                _note_budget_denial("local_outage")
                 return False
             while self._last_minute and now - self._last_minute[0][0] >= 60:
                 self._last_minute.popleft()
             while self._last_day and now - self._last_day[0][0] >= 86400:
                 self._last_day.popleft()
-            if (
-                estimated_tokens > self.config.tpm
-                or estimated_tokens > self.config.tpd
-                or len(self._last_day) >= self.config.rpd
-                or sum(t for _, t in self._last_day) + estimated_tokens > self.config.tpd
-            ):
+            if estimated_tokens > min(self.config.tpm, self.config.tpd):
+                _note_budget_denial("request_too_large")
                 return False
-            if (
-                len(self._last_minute) >= self.config.rpm
-                or sum(t for _, t in self._last_minute) + estimated_tokens > self.config.tpm
-            ):
-                _minute_deferral.set(True)
+            if (len(self._last_day) >= self.config.rpd
+                or sum(t for _, t in self._last_day) + estimated_tokens > self.config.tpd):
+                _note_budget_denial("local_daily")
+                return False
+            count = len(self._last_minute)
+            tokens = sum(t for _, t in self._last_minute)
+            if count >= self.config.rpm or tokens + estimated_tokens > self.config.tpm:
+                # The oldest reservations expire individually in a rolling window.
+                # Wait only until BOTH the requested tokens and one request fit.
+                for stamp, reserved in self._last_minute:
+                    count -= 1
+                    tokens -= reserved
+                    if count < self.config.rpm and tokens + estimated_tokens <= self.config.tpm:
+                        _note_budget_denial("local_minute", max(0.0, stamp + 60 - now) + 0.5)
+                        break
                 return False
             item = (now, estimated_tokens)
             self._last_minute.append(item)
@@ -321,6 +396,7 @@ def _reserve_shared_budget(config: ProviderConfig, estimate: int) -> bool:
                 if expiry.tzinfo is None:
                     expiry = expiry.replace(tzinfo=timezone.utc)
                 if expiry > now:
+                    _note_budget_denial("shared_outage")
                     return False
             present = {
                 row.key: row
@@ -333,8 +409,11 @@ def _reserve_shared_budget(config: ProviderConfig, estimate: int) -> bool:
             if blocked:
                 if any(key.startswith(f"{prefix}s:") for key in blocked):
                     logger.info("Secondary daily AI allowance exhausted provider=%s", config.name)
-                if all(key.startswith(f"{prefix}m:") for key in blocked):
-                    _minute_deferral.set(True)
+                    _note_budget_denial("secondary_daily")
+                elif any(key.startswith(f"{prefix}d:") for key in blocked):
+                    _note_budget_denial("shared_daily")
+                elif all(key.startswith(f"{prefix}m:") for key in blocked):
+                    _note_budget_denial("shared_minute", (minute_start + timedelta(minutes=1) - now).total_seconds() + 0.5)
                 return False
             for key, amount, _ceiling, expiry in requirements:
                 row = present.get(key)
@@ -347,6 +426,7 @@ def _reserve_shared_budget(config: ProviderConfig, estimate: int) -> bool:
     except Exception as exc:
         # Do not make an unmetered free-tier call when central quota storage
         # is unavailable. The caller may use a different verified provider.
+        _note_budget_denial("shared_storage")
         logger.warning(
             "Shared AI provider budget unavailable provider=%s type=%s",
             config.name, type(exc).__name__,
@@ -525,16 +605,20 @@ def _attempt(
     schema_text, compact_instance, completion_allowance, estimated_tokens = _request_plan(
         config, prompt, system_instruction, response_schema)
     budget = _get_budget(config)
+    _budget_denial.set(None)
     if estimated_tokens > config.tpm or estimated_tokens > config.tpd:
         logger.info("AI provider deferred provider=%s reason=request_too_large estimated_tokens=%s", config.name, estimated_tokens)
-        raise FreeAPIError(f"{config.name} request exceeds provider budget")
+        raise FreeAPIBudgetDeferred(f"{config.name} request exceeds provider budget", reason="request_too_large")
     if not budget.reserve(estimated_tokens):
-        logger.info("AI provider deferred provider=%s reason=local_budget estimated_tokens=%s", config.name, estimated_tokens)
-        raise FreeAPIError(f"{config.name} local provider budget unavailable")
+        error = _budget_error(f"{config.name} local provider budget unavailable", "local_unknown")
+        logger.info("AI provider deferred provider=%s reason=%s estimated_tokens=%s", config.name, error.reason, estimated_tokens)
+        raise error
+    _budget_denial.set(None)
     if not _reserve_shared_budget(config, estimated_tokens):
         budget.refund_unsent(estimated_tokens)
-        logger.info("AI provider deferred provider=%s reason=shared_budget estimated_tokens=%s", config.name, estimated_tokens)
-        raise FreeAPIError(f"{config.name} shared provider budget unavailable")
+        error = _budget_error(f"{config.name} shared provider budget unavailable", "shared_unknown")
+        logger.info("AI provider deferred provider=%s reason=%s estimated_tokens=%s", config.name, error.reason, estimated_tokens)
+        raise error
 
     # Shared user/workspace interactive AI limits still apply, and are charged
     # only for calls actually sent to the external API.
@@ -701,15 +785,45 @@ def generate_structured(
         raise FreeAPIError(
             "Free evaluation APIs are disabled for company-private workflows."
         )
-    for config in _structured_route(enabled_configs(), prompt, system_instruction or "Extract only supported facts.", response_schema):
+    instruction = system_instruction or "Extract only supported facts."
+    configs = _structured_route(enabled_configs(), prompt, instruction, response_schema)
+    pacer = _primary_pacer.get()
+    if secondary_work_enabled() or not is_public_schema(response_schema):
+        pacer = None
+    pending = []
+    # Try every configured provider once without waiting. Only requests
+    # denied before transmission on a minute window are eligible for a retry.
+    def attempt(config):
+        return _attempt(config, prompt=prompt, response_schema=response_schema,
+                        system_instruction=instruction, before_attempt=before_attempt)
+
+    def defer(config, error, retries):
+        if (pacer is not None and error.reason in {"local_minute", "shared_minute"}
+                and 0 < error.wait_seconds <= 61 and retries < 3):
+            pending.append((pacer.clock() + error.wait_seconds, config, error.reason, retries))
+
+    for config in configs:
         try:
-            result = _attempt(
-                config, prompt=prompt, response_schema=response_schema,
-                system_instruction=system_instruction or "Extract only supported facts.",
-                before_attempt=before_attempt,
-            )
+            result = attempt(config)
             if isinstance(result, response_schema):
                 return result
+        except FreeAPIBudgetDeferred as exc:
+            defer(config, exc, 0)
+        except FreeAPIError:
+            continue
+    while pending:
+        pending.sort(key=lambda item: item[0])
+        ready_at, config, reason, retries = pending.pop(0)
+        if not pacer.wait_until(ready_at, config.name, reason):
+            break
+        try:
+            result = attempt(config)
+            if isinstance(result, response_schema):
+                pacer.recovered += 1
+                logger.info("AI quota pacing recovered provider=%s stage=%s", config.name, response_schema.__name__)
+                return result
+        except FreeAPIBudgetDeferred as exc:
+            defer(config, exc, retries + 1)
         except FreeAPIError:
             continue
     logger.warning("All enabled community providers exhausted; classification will be retried on a later run")
