@@ -21,6 +21,7 @@ from app.intelligence.schemas import IntelligenceSchema
 
 log = logging.getLogger(__name__)
 VERSION = "section-evidence-v1"
+INDEXED_VERSION = "section-indexed-v2"
 SECTION_CHARS = 5200
 OVERLAP = 300
 MAX_SECTIONS = 18
@@ -160,8 +161,8 @@ def sections(text, size=SECTION_CHARS, overlap=OVERLAP):
     return result
 
 
-def section_key(text):
-    return hashlib.sha256((VERSION + "\n" + text).encode("utf-8")).hexdigest()
+def section_key(text, version=VERSION):
+    return hashlib.sha256((version + "\n" + text).encode("utf-8")).hexdigest()
 
 
 def validated_quotes(text, quotes):
@@ -221,14 +222,24 @@ def section_packet(text, client, *, max_new=4, read=None, write=None):
     new = 0
     extracted = []
     for index, chunk in enumerate(chunks, 1):
-        key = section_key(chunk)
+        indexed = indexed_enabled()
+        key = section_key(chunk, INDEXED_VERSION if indexed else VERSION)
         quotes = read(key)
+        # Reuse old evidence only after literal verification. Never keep
+        # retrying a corrupted legacy cache entry instead of the source.
+        if quotes is None and indexed:
+            legacy = read(section_key(chunk))
+            if legacy is not None:
+                try:
+                    quotes = validated_quotes(chunk, legacy)
+                except (ValueError, TypeError, AttributeError):
+                    log.info("Legacy section cache ignored reason=literal_validation")
         if quotes is None:
             if new >= max_new:
                 log.info("Section evidence deferred completed=%s total=%s", index - 1, len(chunks))
                 raise GeminiResponseError("Sectional extraction incomplete; cached progress retained", retry_reason="document_incomplete")
             try:
-                if indexed_enabled():
+                if indexed:
                     quotes = indexed_quotes(chunk, client)
                 else:
                     token = _quote_source.set(chunk)
