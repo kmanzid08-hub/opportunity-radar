@@ -168,7 +168,9 @@ def drain():
     # Existing provider budgets still gate each external API call.
     hard_cap = q.limit()
     adaptive = enabled("CANDIDATE_ADAPTIVE_BATCH")
-    target = min(12, hard_cap) if adaptive else hard_cap
+    pressure = enabled("BACKLOG_DISCOVERY_CONTROL")
+    initial_target = 18 if pressure and q.counts().get("PENDING", 0) >= 36 else 12
+    target = min(initial_target, hard_cap) if adaptive else hard_cap
     started = time.monotonic()
     healthy = 0
     quota_pauses = 0
@@ -223,7 +225,8 @@ def drain():
                     log.info("Quota recovery pause=%s seconds=62; other queued work resumes", quota_pauses)
                     time.sleep(62)
                     consecutive = 0
-                    healthy = 0
+                    if not pressure:
+                        healthy = 0
                     target = min(hard_cap, max(target, totals["attempted"] + 3))
             else:
                 if status in {"review", "rejected", "screened"} and firm_notice_conflict(raw.title, raw.description or "", q.now().date()):
@@ -235,7 +238,11 @@ def drain():
                 healthy += 1
         if adaptive:
             if consecutive:
-                healthy = 0
+                # One isolated provider deferral must not erase a successful
+                # batch's progress. Two consecutive failures still shrink
+                # the target and the existing three-failure breaker remains.
+                if not pressure or consecutive >= 2:
+                    healthy = 0
                 if consecutive >= 2:
                     target = min(target, totals["attempted"] + 3)
             elif healthy >= 6:
