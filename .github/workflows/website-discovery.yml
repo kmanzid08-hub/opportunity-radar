@@ -12,6 +12,12 @@ on:
     types: [completed]
     branches: [main]
   workflow_dispatch:
+    inputs:
+      watchdog:
+        description: Automatic recovery; keep durable shard checkpoints
+        type: boolean
+        required: false
+        default: false
   push:
     branches: [main]
     paths:
@@ -62,20 +68,21 @@ jobs:
       AI_SHARED_PROVIDER_BUDGETS: "true"
       AI_SECONDARY_BUDGET: "true"
       # Watchdog runs follow the normal durable two-hour shard checkpoints.
-      FORCE_WEBSITE_DISCOVERY: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-discovery]') && !contains(github.event.head_commit.message, '[watchdog]')) }}
+      FORCE_WEBSITE_DISCOVERY: ${{ (github.event_name == 'workflow_dispatch' && inputs.watchdog != true) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-discovery]') && !contains(github.event.head_commit.message, '[watchdog]')) }}
 
     steps:
       - name: Gate scan-triggered discovery recovery
         id: discovery_gate
         env:
           GH_TOKEN: ${{ github.token }}
+          AUTOMATIC_DISCOVERY: ${{ github.event_name == 'workflow_run' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.watchdog == true) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[watchdog]')) }}
         shell: bash
         run: |
           python3 - <<'PY'
           import os, json, urllib.request
           from datetime import datetime, timezone, timedelta
           should_run = True
-          if os.environ["GITHUB_EVENT_NAME"] == "workflow_run":
+          if os.environ["AUTOMATIC_DISCOVERY"] == "true":
               should_run = False
               base = os.environ["GITHUB_API_URL"] + "/repos/" + os.environ["GITHUB_REPOSITORY"] + "/actions"
               headers = {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"}
@@ -94,13 +101,20 @@ jobs:
                                   return True
                   return False
               try:
-                  with open(os.environ["GITHUB_EVENT_PATH"]) as handle:
-                      upstream = json.load(handle)["workflow_run"]
                   now = datetime.now(timezone.utc)
                   slot = now.replace(hour=now.hour - now.hour % 2, minute=0, second=0, microsecond=0)
                   cutoff = min(slot, now - timedelta(minutes=45))
-                  should_run = step_started(upstream["id"], "scan",
-                      "Scan and qualify newly discovered opportunities with AI", now - timedelta(minutes=60))
+                  should_run = True
+                  if os.environ["GITHUB_EVENT_NAME"] == "workflow_run":
+                      with open(os.environ["GITHUB_EVENT_PATH"]) as handle:
+                          upstream = json.load(handle)["workflow_run"]
+                      should_run = step_started(upstream["id"], "scan",
+                          "Scan and qualify newly discovered opportunities with AI", now - timedelta(minutes=60))
+                  if should_run:
+                      scans = fetch("/workflows/daily-tender-scan.yml/runs?branch=main&per_page=15")["workflow_runs"]
+                      if any(run["status"] in {"in_progress", "queued", "waiting", "pending", "requested"} for run in scans):
+                          should_run = False
+                          print("Discovery postponed while scan is active")
                   if should_run:
                       runs = fetch("/workflows/website-discovery.yml/runs?branch=main&per_page=30")["workflow_runs"]
                       for run in runs:
