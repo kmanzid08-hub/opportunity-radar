@@ -204,9 +204,9 @@ def analyze_opportunity(
         # Never persist fabricated applicant restrictions. If an explicitly
         # enabled backup exists, retry once and re-verify the evidence against
         # the actual page. No unverified quote reaches the matching pipeline.
-        from app.intelligence import openai_fallback
+        from app.intelligence import openai_fallback, free_api_fallback
 
-        if openai_fallback.fallback_enabled():
+        if openai_fallback.fallback_enabled() and not free_api_fallback.secondary_work_enabled():
             try:
                 corrected = openai_fallback.generate_structured(
                     prompt,
