@@ -1,0 +1,33 @@
+name: Schedule recovery watchdog
+
+on:
+  schedule:
+    - cron: "19,49 * * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/schedule-recovery-watchdog.yml
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: opportunity-radar-schedule-recovery
+  cancel-in-progress: false
+
+jobs:
+  recover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check out tested scheduling policy
+        uses: actions/checkout@v4
+        with:
+          ref: global-saas-development
+          persist-credentials: false
+      - name: Recover missed ingestion or discovery slot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m app.workflow_recovery
