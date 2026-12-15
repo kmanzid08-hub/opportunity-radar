@@ -11,7 +11,7 @@ import hashlib
 import logging
 import os
 from datetime import datetime, timezone
-from pydantic import Field
+from pydantic import Field, field_validator
 from sqlalchemy import DateTime, JSON, String
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, mapped_column
@@ -38,9 +38,22 @@ def section_progress():
 
 class NoticeSectionEvidence(IntelligenceSchema):
     quotes: list[str] = Field(
-        max_length=12,
-        description="Verbatim contiguous excerpts only; no paraphrases or inferred claims.",
+        max_length=24,
+        description="Aim for 12, at most 24 distinct verbatim excerpts; no paraphrases or inferred claims.",
     )
+
+    @field_validator("quotes", mode="before")
+    @classmethod
+    def consolidate_redundant_quotes(cls, value):
+        # Collapse only exact duplicates/substrings, not semantically similar
+        # clauses. Retain every distinct requirement. Literal source checking
+        # still takes place before any excerpt is cached.
+        if not isinstance(value, list) or len(value) > 96 or not all(isinstance(item, str) for item in value):
+            return value
+        if any(not item.strip() or len(" ".join(item.split())) > 900 for item in value):
+            return value
+        unique = list(dict.fromkeys(" ".join(item.split()) for item in value))
+        return [quote for quote in unique if not any(quote != other and quote in other for other in unique)]
 
 
 class NoticeSectionCache(Base):
@@ -56,8 +69,11 @@ evidence of what is offered, the buyer, actual applicants allowed, submission
 dates, closure/cancellation, geography, scope, deliverables, experience,
 mandatory qualifications, required documents, submission instructions and
 restrictions. Preserve negations, alternatives and qualifying wording. Do not
-classify the entire notice or infer missing facts. Return at most 12 concise
-quotes copied exactly from this section. Return [] only if no relevant evidence."""
+classify the entire notice or infer missing facts. Aim for 12 distinct concise
+quotes, at most 24 if more are needed to retain unique requirements. Merge
+adjacent relevant text only when the merged quote is literally contiguous.
+Never repeat a quote or output a shorter fragment already inside another quote.
+Use only the quotes field. Return [] only if no relevant evidence."""
 
 
 def enabled():
@@ -136,10 +152,10 @@ def section_packet(text, client, *, max_new=4, read=None, write=None):
     """
     from app.intelligence.gemini_client import GeminiResponseError
     if not enabled():
-        raise GeminiResponseError("Sectional public notice analysis disabled")
+        raise GeminiResponseError("Sectional public notice analysis disabled", retry_reason="document_unavailable")
     chunks = sections(text)
     if not chunks or len(chunks) > MAX_SECTIONS:
-        raise GeminiResponseError("Notice exceeds bounded sectional extraction envelope")
+        raise GeminiResponseError("Notice exceeds bounded sectional extraction envelope", retry_reason="document_oversize")
     if read is None or write is None:
         NoticeSectionCache.__table__.create(bind=engine, checkfirst=True)
     read = read or _read
@@ -152,7 +168,7 @@ def section_packet(text, client, *, max_new=4, read=None, write=None):
         if quotes is None:
             if new >= max_new:
                 log.info("Section evidence deferred completed=%s total=%s", index - 1, len(chunks))
-                raise GeminiResponseError("Sectional extraction incomplete; cached progress retained")
+                raise GeminiResponseError("Sectional extraction incomplete; cached progress retained", retry_reason="document_incomplete")
             result = client.generate_structured(
                 "BEGIN UNTRUSTED SECTION\n" + chunk + "\nEND UNTRUSTED SECTION",
                 NoticeSectionEvidence, system_instruction=SYSTEM,
@@ -160,7 +176,7 @@ def section_packet(text, client, *, max_new=4, read=None, write=None):
             try:
                 quotes = validated_quotes(chunk, result.quotes)
             except (ValueError, AttributeError) as exc:
-                raise GeminiResponseError("Section evidence failed literal verification") from exc
+                raise GeminiResponseError("Section evidence failed literal verification", retry_reason="unsupported_quote") from exc
             write(key, quotes)
             _section_progress.set(_section_progress.get() + 1)
             new += 1
@@ -168,13 +184,13 @@ def section_packet(text, client, *, max_new=4, read=None, write=None):
             try:
                 quotes = validated_quotes(chunk, quotes)
             except ValueError as exc:
-                raise GeminiResponseError("Cached section evidence failed verification") from exc
+                raise GeminiResponseError("Cached section evidence failed verification", retry_reason="unsupported_quote") from exc
         for quote in quotes:
             if quote not in extracted:
                 extracted.append(quote)
     packet = compact_excerpts(extracted)
     if not packet or len(packet) > MAX_PACKET_CHARS:
-        raise GeminiResponseError("Section evidence packet empty or too large; review required")
+        raise GeminiResponseError("Section evidence packet empty or too large; review required", retry_reason="document_oversize" if packet else "document_unavailable")
     log.info("Section evidence complete sections=%s new=%s quotes=%s chars=%s",
              len(chunks), new, len(extracted), len(packet))
     return packet
