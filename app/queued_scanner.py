@@ -5,6 +5,7 @@ import os
 import logging
 import time
 from collections import Counter, defaultdict
+from contextvars import ContextVar
 from datetime import datetime, timezone, timedelta
 from dataclasses import replace
 from zoneinfo import ZoneInfo
@@ -21,6 +22,7 @@ from app.intelligence.opportunity_pipeline import (
 from app.intelligence.matching_engine import load_active_company_profiles
 
 log = logging.getLogger(__name__)
+_retry_reason = ContextVar("candidate_retry_reason", default="classification_unavailable")
 
 
 def enabled(name):
@@ -154,6 +156,7 @@ def save_verified_outcome(raw, result):
 def process_one(raw):
     result = process_opportunity_candidate(raw, country_context=raw.country_context)
     if result.status is OpportunityProcessingStatus.ERROR:
+        _retry_reason.set(getattr(result, "retry_reason", None) or "classification_unavailable")
         return "retry"
     if result.status in {OpportunityProcessingStatus.REVIEW, OpportunityProcessingStatus.REJECTED}:
         return "review" if result.status is OpportunityProcessingStatus.REVIEW else "rejected"
@@ -179,6 +182,7 @@ def _drain():
     totals = dict(attempted=0, new=0, existing=0, rejected=0, review=0, screened=0, deferred=0, errors=0)
     consecutive = 0
     by_source = defaultdict(Counter)
+    retry_reasons = Counter()
     # Grow a successful batch in small increments, never past the hard cap.
     # Existing provider budgets still gate each external API call.
     hard_cap = q.limit()
@@ -204,6 +208,7 @@ def _drain():
         source_totals["attempted"] += 1
         reset_minute_deferral()
         reset_section_progress()
+        _retry_reason.set("classification_unavailable")
         try:
             # Keep a deterministic audit sample in the ordinary AI path.
             # This is a business-only pipeline, not an employment service.
@@ -221,11 +226,17 @@ def _drain():
         else:
             if status == "retry":
                 advanced = section_progress() > 0
-                q.finish(key, token, error="classification_unavailable", attempts=attempts, progress=advanced)
+                reason = _retry_reason.get()
+                retry_reasons[reason] += 1
+                q.finish(key, token, error=reason, attempts=attempts, progress=advanced)
+                log.info("Candidate deferred key=%s reason=%s progress=%s", key[:12], reason, advanced)
                 totals["deferred"] += 1
                 source_totals["deferred"] += 1
                 if advanced:
                     log.info("Candidate retained with new verified sections=%s", section_progress())
+                    consecutive = 0
+                elif reason in {"document_incomplete", "document_oversize", "document_unavailable", "unsupported_quote", "request_oversize"}:
+                    # Evidence limitations on a single document do not imply a provider outage.
                     consecutive = 0
                 else:
                     consecutive += 1
@@ -268,6 +279,7 @@ def _drain():
         if consecutive >= 3:
             log.warning("Queue paused after three consecutive processing failures; pending work retained")
             break
+    log.info("Queue retry categories %s", dict(retry_reasons))
     for source_name, summary in sorted(by_source.items()):
         log.info("Queue source yield source=%s outcomes=%s", source_name, dict(summary))
     return totals
@@ -275,6 +287,8 @@ def _drain():
 
 def run_queued_scan():
     q.ensure_queue()
+    if enabled("TYPED_QUEUE_RECOVERY"):
+        log.info("Legacy queue retry migration rescheduled=%s", q.recover_legacy_deferrals())
     profiles = load_active_company_profiles(None)
     if enabled("QUEUE_PROCESS_ONLY"):
         found, added, discovery_errors = 0, 0, 0
@@ -286,6 +300,8 @@ def run_queued_scan():
     log.info("Queue processing %s", totals)
     outstanding = q.counts()
     log.info("Queue outstanding states=%s", outstanding)
+    if enabled("TYPED_QUEUE_RECOVERY"):
+        log.info("Queue pending diagnostics %s", q.pending_diagnostics())
     if enabled("QUALITY_RECOVERY"):
         from app.quality_recovery import run_quality_recovery, run_positive_rechecks
         from app.intelligence.free_api_fallback import secondary_work

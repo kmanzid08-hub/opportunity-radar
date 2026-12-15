@@ -216,7 +216,8 @@ def finish(key, token, *, error=None, attempts=1, screened=False, progress=False
     values = dict(lease_token=None, lease_until=None, last_error=error)
     if error:
         # Preserve all failures indefinitely; repeated failures become less frequent.
-        values.update(state="PENDING", next_attempt_at=stamp + timedelta(minutes=15 if progress else min(1440, 15 * 2 ** min(attempts-1, 7))))
+        from app.intelligence.retry_policy import retry_minutes
+        values.update(state="PENDING", next_attempt_at=stamp + timedelta(minutes=retry_minutes(error, attempts, progress=progress)))
     else:
         values.update(state="SCREENED" if screened else "DONE", completed_at=stamp)
     with SessionLocal() as db:
@@ -227,6 +228,60 @@ def finish(key, token, *, error=None, attempts=1, screened=False, progress=False
         if result.rowcount != 1:
             raise RuntimeError("Candidate lease lost")
         db.commit()
+
+
+def pending_diagnostics(stamp=None):
+    """Only aggregated public queue state; no raw descriptions or URLs."""
+    stamp = stamp or now()
+    with SessionLocal() as db:
+        rows = db.execute(select(CandidateQueue.last_error, func.count(),
+            func.min(CandidateQueue.next_attempt_at)).where(
+                CandidateQueue.state == "PENDING").group_by(CandidateQueue.last_error)).all()
+        ready = db.scalar(select(func.count()).select_from(CandidateQueue).where(
+            CandidateQueue.state == "PENDING", CandidateQueue.next_attempt_at <= stamp))
+    from app.intelligence.retry_policy import DELAYS
+    reasons = {}
+    next_due = None
+    for reason, count, earliest in rows:
+        key = reason if reason in DELAYS else "other_or_new"
+        reasons[key] = reasons.get(key, 0) + count
+        if earliest is not None:
+            if earliest.tzinfo is None:
+                earliest = earliest.replace(tzinfo=timezone.utc)
+            if next_due is None or earliest < next_due:
+                next_due = earliest
+    return {"ready": ready or 0, "reasons": reasons,
+            "next_due": next_due.isoformat() if next_due else None}
+
+
+def recover_legacy_deferrals(*, limit=15):
+    """One bounded migration pass for previously untyped failures.
+
+    Do not reset attempts, remove evidence, touch leases, or bypass API budgets.
+    Rows with new explicit cooldown categories are left alone.
+    """
+    stamp = now()
+    marker = "retry-policy-v2-legacy-recovery"
+    with SessionLocal() as db:
+        if db.get(ScanCheckpoint, marker) is not None:
+            return 0
+        # One primary worker is scheduled at a time. On Postgres the row
+        # selection also locks each claimed row against concurrent workers.
+        rows = list(db.scalars(select(CandidateQueue).where(
+            CandidateQueue.state == "PENDING",
+            CandidateQueue.last_error == "classification_unavailable",
+            CandidateQueue.next_attempt_at > stamp + timedelta(minutes=15),
+        ).order_by(CandidateQueue.priority.desc(), CandidateQueue.created_at.asc())
+        .limit(max(0, min(15, limit))).with_for_update(skip_locked=True)))
+        for row in rows:
+            row.next_attempt_at = stamp
+        db.add(ScanCheckpoint(name=marker, completed_at=stamp))
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            return 0
+        return len(rows)
 
 
 def counts():

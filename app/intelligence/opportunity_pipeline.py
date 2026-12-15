@@ -85,6 +85,7 @@ class OpportunityProcessingOutcome:
     analyzed: bool
     filtered_opportunity: FilteredOpportunity | None = None
     duplicate_opportunity_id: int | None = None
+    retry_reason: str | None = None
 
 
 def _utc_now() -> datetime:
@@ -523,17 +524,20 @@ def process_opportunity_candidate(
         if raw.outgoing_links:
             arguments["outgoing_links"] = raw.outgoing_links
         analysis = analyze(**arguments)
-    except GeminiError:
+    except GeminiError as exc:
+        from app.intelligence.retry_policy import classify_retry
+        reason = classify_retry(exc)
         if not require_verified:
             _persist_error(
                 raw=raw,
                 content_fingerprint=content_fingerprint,
-                reason="Gemini opportunity analysis failed.",
+                reason="Gemini opportunity analysis failed: " + reason,
             )
         return OpportunityProcessingOutcome(
             status=OpportunityProcessingStatus.ERROR,
             analysis=None,
             analyzed=True,
+            retry_reason=reason,
         )
 
     if not isinstance(analysis, OpportunityAnalysis):

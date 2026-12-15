@@ -126,12 +126,35 @@ PROVIDERS = {
 class FreeAPIError(RuntimeError):
     """Safe error indicating no usable, schema-valid free backup response."""
 
+    def __init__(self, message, *, retry_reason=None):
+        super().__init__(message)
+        self.retry_reason = retry_reason
+
+
+def exhaustion_reason(reasons):
+    """Identify a retryable route without confusing an outage with a quota."""
+    for reason in ("quota_minute", "structured_output", "provider_unavailable",
+                   "quota_daily", "request_oversize"):
+        if reason in reasons:
+            return reason
+    return "classification_unavailable"
+
+
+def reservation_retry_reason(reason):
+    if reason in {"local_minute", "shared_minute"}:
+        return "quota_minute"
+    if reason in {"local_daily", "shared_daily", "secondary_daily"}:
+        return "quota_daily"
+    if reason == "request_too_large":
+        return "request_oversize"
+    return "provider_unavailable"
+
 
 class FreeAPIBudgetDeferred(FreeAPIError):
     """A reservation was denied before any provider request was sent."""
 
     def __init__(self, message, *, reason, wait_seconds=0.0):
-        super().__init__(message)
+        super().__init__(message, retry_reason=reservation_retry_reason(reason))
         self.reason = reason
         self.wait_seconds = wait_seconds
 
@@ -549,7 +572,16 @@ def _completion_budget(config, response_schema, prompt, system, schema_text):
     return maximum
 
 
+def _groq_contract_note(config, response_schema):
+    if config.name == "groq" and response_schema is not None and response_schema.__name__ == "OpportunityAnalysis":
+        return ("\nUse exactly the keys defined by the response schema. "
+                "No aliases, wrappers, extra fields, or schema metadata. "
+                "Put eligibility_countries and document/qualification requirements at the top level.")
+    return ""
+
+
 def _request_plan(config, prompt, system_instruction, response_schema):
+    system_instruction += _groq_contract_note(config, response_schema)
     schema_text = (
         json.dumps(_compact_schema(response_schema), ensure_ascii=False, separators=(",", ":"))
         if response_schema is not None else ""
@@ -638,7 +670,7 @@ def _attempt(
         args: dict[str, Any] = {
             "model": config.model,
             "messages": [
-                {"role": "system", "content": system_instruction},
+                {"role": "system", "content": system_instruction + _groq_contract_note(config, response_schema)},
                 {"role": "user", "content": prompt},
             ],
             "max_tokens": completion_allowance,
@@ -671,7 +703,7 @@ def _attempt(
         usage = getattr(response, "usage", None)
         if not response.choices:
             logger.warning("AI response rejected provider=%s reason=no_choices", config.name)
-            raise FreeAPIError("No provider choices.")
+            raise FreeAPIError("No provider choices.", retry_reason="structured_output")
         choice = response.choices[0]
         finish_reason = getattr(choice, "finish_reason", None)
         body = getattr(choice.message, "content", None)
@@ -685,10 +717,10 @@ def _attempt(
         )
         if finish_reason == "length":
             logger.warning("AI response rejected provider=%s reason=truncated", config.name)
-            raise FreeAPIError("Truncated provider response.")
+            raise FreeAPIError("Truncated provider response.", retry_reason="structured_output")
         if not isinstance(body, str) or not body.strip():
             logger.warning("AI response rejected provider=%s reason=empty_content", config.name)
-            raise FreeAPIError("Empty provider response.")
+            raise FreeAPIError("Empty provider response.", retry_reason="structured_output")
         if response_schema is not None:
             cleaned = body.strip()
             # Some OpenAI-compatible endpoints wrap otherwise valid JSON in a fence.
@@ -704,10 +736,17 @@ def _attempt(
                     result = response_schema.model_validate_json(cleaned)
             except json.JSONDecodeError:
                 logger.warning("AI response rejected provider=%s reason=invalid_json", config.name)
-                raise FreeAPIError("Invalid structured provider response.") from None
+                raise FreeAPIError("Invalid structured provider response.", retry_reason="structured_output") from None
             except ValidationError as exc:
                 from app.intelligence.downstream_diagnostics import validation_details
                 details = validation_details(exc, response_schema)
+                # Counts and allowlisted shapes only; never log extra key names or values.
+                extra_paths = [item["field"] for item in details if item["error"] == "extra_forbidden"]
+                if extra_paths:
+                    logger.info("Structured extras provider=%s schema=%s root_count=%s nested_count=%s",
+                                config.name, response_schema.__name__,
+                                sum(path == "<unknown>" for path in extra_paths),
+                                sum(path != "<unknown>" for path in extra_paths))
                 # Never log response content or proprietary input.
                 logger.warning(
                     "AI response rejected provider=%s reason=schema_validation "
@@ -716,7 +755,7 @@ def _attempt(
                     ",".join(item["field"] for item in details[:5]),
                     ",".join(item["error"] for item in details[:5]),
                 )
-                raise FreeAPIError("Invalid structured provider response.") from None
+                raise FreeAPIError("Invalid structured provider response.", retry_reason="structured_output") from None
         else:
             result = body.strip()
         usage = getattr(response, "usage", None)
@@ -755,7 +794,7 @@ def _attempt(
             "Community API unavailable provider=%s error_type=%s status=%s",
             config.name, kind, status if isinstance(status, int) else "unknown",
         )
-        raise FreeAPIError(f"{config.name} did not produce a valid response") from None
+        raise FreeAPIError(f"{config.name} did not produce a valid response", retry_reason="provider_unavailable") from None
 
 
 def is_public_schema(response_schema):
@@ -791,6 +830,7 @@ def generate_structured(
     if secondary_work_enabled() or not is_public_schema(response_schema):
         pacer = None
     pending = []
+    reasons = []
     # Try every configured provider once without waiting. Only requests
     # denied before transmission on a minute window are eligible for a retry.
     def attempt(config):
@@ -798,6 +838,7 @@ def generate_structured(
                         system_instruction=instruction, before_attempt=before_attempt)
 
     def defer(config, error, retries):
+        reasons.append(error.retry_reason)
         if (pacer is not None and error.reason in {"local_minute", "shared_minute"}
                 and 0 < error.wait_seconds <= 61 and retries < 3):
             pending.append((pacer.clock() + error.wait_seconds, config, error.reason, retries))
@@ -809,7 +850,8 @@ def generate_structured(
                 return result
         except FreeAPIBudgetDeferred as exc:
             defer(config, exc, 0)
-        except FreeAPIError:
+        except FreeAPIError as exc:
+            reasons.append(exc.retry_reason or "provider_unavailable")
             continue
     while pending:
         pending.sort(key=lambda item: item[0])
@@ -824,10 +866,11 @@ def generate_structured(
                 return result
         except FreeAPIBudgetDeferred as exc:
             defer(config, exc, retries + 1)
-        except FreeAPIError:
+        except FreeAPIError as exc:
+            reasons.append(exc.retry_reason or "provider_unavailable")
             continue
     logger.warning("All enabled community providers exhausted; classification will be retried on a later run")
-    raise FreeAPIError("No enabled community API could produce a validated result.")
+    raise FreeAPIError("No enabled community API could produce a validated result.", retry_reason=exhaustion_reason(reasons))
 
 
 def generate_text(prompt: str, *, system_instruction: str | None = None) -> str:
