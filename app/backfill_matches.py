@@ -15,7 +15,7 @@ from sqlalchemy import or_, select
 from app.database import SessionLocal
 from app.intelligence.match_store import match_is_current
 from app.intelligence.matching_engine import (
-    CompanyMatchProcessingStatus,
+    CompanyMatchProcessingStatus, CompanyMatchOutcome, _match_from_record,
     load_active_company_profiles,
     match_verified_opportunity,
 )
@@ -25,7 +25,8 @@ from app.intelligence.opportunity_pipeline import (
     opportunity_quality_status,
 )
 from app.intelligence.triage_engine import triage_verified_opportunity
-from app.models import CompanyOpportunityMatch, Opportunity
+from app.models import CompanyOpportunityMatch, CompanyOpportunityTriage, Opportunity
+from app.intelligence.triage_store import stored_triage_result
 
 log = logging.getLogger("opportunity_radar.backfill")
 
@@ -75,6 +76,7 @@ def main() -> None:
         }
 
         todo = []
+        priority = {}
         for opportunity in opportunities:
             analysis = analyses.get(opportunity.id)
             if (
@@ -91,14 +93,30 @@ def main() -> None:
                 if retry_due(record, stamp):
                     needed.append(profile)
             if needed:
+                # Revalidate previously positive matches and genuinely
+                # missing matches before low-value repeated assessments.
+                prior_positive = any(
+                    getattr(existing_matches.get((p.company_id, opportunity.id)), "qualifies_for_feed", False)
+                    for p in needed
+                )
+                missing = any((p.company_id, opportunity.id) not in existing_matches for p in needed)
+                priority[opportunity.id] = (not prior_positive, not missing)
                 todo.append((opportunity.id, needed))
+        todo.sort(key=lambda item: priority[item[0]])
 
     log.info(
         "Backfill: %s active companies; %s current shared notices; "
         "%s verified notices needing matching; processing up to %s",
         len(profiles), len(opportunities), len(todo), limit,
     )
-    _process_batch(todo, limit=limit, profiles=profiles)
+    separated = os.getenv("MATCH_PRIMARY_FIRST", "").lower() in {"1", "true", "yes", "on"}
+    completed, errors = _process_batch(todo, limit=limit, profiles=profiles, defer_triage=separated)
+    if separated:
+        if completed < len(todo) or errors:
+            log.info("Triage refresh postponed: incomplete matching remaining=%s errors=%s", len(todo) - completed, errors)
+        else:
+            refresh_triage(profiles, limit=3)
+
 
 
 def retry_due(record, stamp):
@@ -111,7 +129,7 @@ def retry_due(record, stamp):
     return stamp - last >= timedelta(minutes=30)
 
 
-def _process_batch(todo: list, *, limit: int, profiles) -> None:
+def _process_batch(todo: list, *, limit: int, profiles, defer_triage=False) -> tuple[int, int]:
     completed = 0
     matched = 0
     errors = 0
@@ -131,9 +149,10 @@ def _process_batch(todo: list, *, limit: int, profiles) -> None:
                 for item in outcomes
             )
             errors += match_errors
-            triage_verified_opportunity(
-                opportunity_id, profiles=selected, matches=outcomes
-            )
+            if not defer_triage:
+                triage_verified_opportunity(
+                    opportunity_id, profiles=selected, matches=outcomes
+                )
             if not match_errors:
                 completed += 1
                 consecutive = 0
@@ -152,6 +171,69 @@ def _process_batch(todo: list, *, limit: int, profiles) -> None:
         completed, matched, errors, len(todo) - completed,
         attempted, attempted - completed,
     )
+    return completed, errors
+
+
+def refresh_triage(profiles, *, limit=3):
+    """Refresh only current qualifying pairs, after primary matching is caught up.
+
+    Triage is optional bid-readiness advice, not part of the qualification
+    gate. Keep a separate bounded retry path even when no match needs repair.
+    """
+    stamp = datetime.now(timezone.utc)
+    profile_map = {p.company_id: p for p in profiles}
+    tasks = []
+    with SessionLocal() as db:
+        rows = list(db.execute(select(CompanyOpportunityMatch, Opportunity).join(
+            Opportunity, Opportunity.id == CompanyOpportunityMatch.opportunity_id
+        ).where(
+            CompanyOpportunityMatch.organization_id.in_(profile_map),
+            CompanyOpportunityMatch.qualifies_for_feed.is_(True),
+            CompanyOpportunityMatch.error_reason.is_(None),
+            Opportunity.workspace_id.is_(None),
+            Opportunity.is_expired.is_(False),
+            or_(Opportunity.deadline.is_(None), Opportunity.deadline >= stamp.date()),
+        ).order_by(Opportunity.deadline.asc().nulls_last(), Opportunity.id.asc()).limit(500)))
+        ids = {notice.id for _, notice in rows}
+        analyses = load_canonical_analyses(db, ids)
+        triage = {(r.organization_id, r.opportunity_id): r for r in db.scalars(
+            select(CompanyOpportunityTriage).where(CompanyOpportunityTriage.opportunity_id.in_(ids))
+        )}
+        for record, notice in rows:
+            profile = profile_map[record.organization_id]
+            analysis = analyses.get(notice.id)
+            if analysis is None or opportunity_quality_status(analysis) is not OpportunityProcessingStatus.VERIFIED:
+                continue
+            if not match_is_current(record, profile=profile, analysis=analysis):
+                continue
+            match = _match_from_record(record)
+            if match is None:
+                continue
+            previous = triage.get((profile.company_id, notice.id))
+            if stored_triage_result(notice, record, previous, profile=profile, analysis=analysis) is not None:
+                continue
+            if previous is not None and previous.error_reason and previous.assessed_at:
+                last = previous.assessed_at
+                if last.tzinfo is None:
+                    last = last.replace(tzinfo=timezone.utc)
+                if stamp - last < timedelta(hours=2):
+                    continue
+            tasks.append((notice.id, profile, CompanyMatchOutcome(
+                profile.company_id, CompanyMatchProcessingStatus.CACHED, match, True)))
+    errors = done = 0
+    for opportunity_id, profile, match in tasks[:limit]:
+        try:
+            outcomes = triage_verified_opportunity(opportunity_id, profiles=[profile], matches=[match])
+            if any(o.status == "ERROR" for o in outcomes):
+                errors += 1
+            else:
+                done += 1
+        except Exception:
+            errors += 1
+            log.exception("Triage retry failed opportunity=%s", opportunity_id)
+        if errors >= 2:
+            break
+    log.info("Independent triage refresh completed=%s errors=%s due=%s", done, errors, len(tasks))
 
 
 if __name__ == "__main__":
