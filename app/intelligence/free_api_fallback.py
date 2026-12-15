@@ -469,14 +469,7 @@ def _completion_budget(config, response_schema, prompt, system, schema_text):
     return maximum
 
 
-def _attempt(
-    config: ProviderConfig,
-    *,
-    prompt: str,
-    system_instruction: str,
-    response_schema: type[ResponseModel] | None,
-    before_attempt: Callable[[], None] | None,
-) -> ResponseModel | str:
+def _request_plan(config, prompt, system_instruction, response_schema):
     schema_text = (
         json.dumps(_compact_schema(response_schema), ensure_ascii=False, separators=(",", ":"))
         if response_schema is not None else ""
@@ -493,6 +486,44 @@ def _attempt(
     estimated_tokens = _reserve_usage(
         prompt, system_instruction, schema_text, completion_allowance
     )
+    return schema_text, compact_instance, completion_allowance, estimated_tokens
+
+
+def _structured_route(configs, prompt, system_instruction, response_schema):
+    """Send small public requests to the smaller provider and large ones
+    to the provider with headroom. No provider limits or privacy gates change.
+
+    Reorder only; the second provider still gets a chance after failure.
+    Keep the original rotation for other schemas and mid-sized requests.
+    """
+    ordered = _ordered_configs(configs)
+    if response_schema.__name__ not in {"OpportunityAnalysis", "NoticeSectionEvidence"}:
+        return ordered
+    plans = {c.name: _request_plan(c, prompt, system_instruction, response_schema)[3] for c in ordered}
+    def preference(c):
+        estimate = plans[c.name]
+        fits = estimate <= min(c.tpm, c.tpd)
+        # Leave the small-token provider available for compact extractions
+        # instead of spending most of a minute window on one long request.
+        if c.name == "groq":
+            efficient = estimate <= min(c.tpm, c.tpd) * 0.65
+            priority = 0 if efficient else 2
+        else:
+            priority = 1
+        return (not fits, priority)
+    return sorted(ordered, key=preference)
+
+
+def _attempt(
+    config: ProviderConfig,
+    *,
+    prompt: str,
+    system_instruction: str,
+    response_schema: type[ResponseModel] | None,
+    before_attempt: Callable[[], None] | None,
+) -> ResponseModel | str:
+    schema_text, compact_instance, completion_allowance, estimated_tokens = _request_plan(
+        config, prompt, system_instruction, response_schema)
     budget = _get_budget(config)
     if estimated_tokens > config.tpm or estimated_tokens > config.tpd:
         logger.info("AI provider deferred provider=%s reason=request_too_large estimated_tokens=%s", config.name, estimated_tokens)
@@ -670,7 +701,7 @@ def generate_structured(
         raise FreeAPIError(
             "Free evaluation APIs are disabled for company-private workflows."
         )
-    for config in _ordered_configs(enabled_configs()):
+    for config in _structured_route(enabled_configs(), prompt, system_instruction or "Extract only supported facts.", response_schema):
         try:
             result = _attempt(
                 config, prompt=prompt, response_schema=response_schema,
