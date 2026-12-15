@@ -6,6 +6,7 @@ than re-send completed sections. This is an extraction aid, not a classifier.
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 import hashlib
 import logging
 import os
@@ -24,6 +25,15 @@ SECTION_CHARS = 5200
 OVERLAP = 300
 MAX_SECTIONS = 18
 MAX_PACKET_CHARS = 22000
+_section_progress: ContextVar[int] = ContextVar("notice_section_progress", default=0)
+
+
+def reset_section_progress():
+    _section_progress.set(0)
+
+
+def section_progress():
+    return _section_progress.get()
 
 
 class NoticeSectionEvidence(IntelligenceSchema):
@@ -152,6 +162,7 @@ def section_packet(text, client, *, max_new=4, read=None, write=None):
             except (ValueError, AttributeError) as exc:
                 raise GeminiResponseError("Section evidence failed literal verification") from exc
             write(key, quotes)
+            _section_progress.set(_section_progress.get() + 1)
             new += 1
         else:
             try:

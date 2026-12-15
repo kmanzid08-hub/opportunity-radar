@@ -1,5 +1,5 @@
 """Read-only quality review of retained public candidate evidence."""
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timezone, timedelta
 import logging
 from urllib.parse import urlsplit, urlunsplit
 
@@ -80,6 +80,13 @@ def run_rejection_audit(limit=3):
                 continue
             if db.get(q.ScanCheckpoint, marker):
                 continue
+            previous_failure = db.get(q.ScanCheckpoint, "quality-audit-retry:" + candidate.key)
+            if previous_failure is not None:
+                stamp = previous_failure.completed_at
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=timezone.utc)
+                if q.now() - stamp < timedelta(hours=6):
+                    continue
             entries.append((marker, raw, old))
         db.commit()
     completed = disagreement = failures = 0
@@ -109,6 +116,7 @@ def run_rejection_audit(limit=3):
                 log.info("Rejection audit old=%s new=%s key=%s", old, new, marker)
         except Exception as exc:
             failures += 1
+            q.record_checkpoint(marker.replace("quality-audit:", "quality-audit-retry:", 1))
             log.warning("Rejection audit deferred type=%s", type(exc).__name__)
     log.info("Rejection audit reviewed=%s potential_misses=%s unavailable=%s", completed, disagreement, failures)
     return completed, disagreement, failures
@@ -117,4 +125,9 @@ def run_rejection_audit(limit=3):
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     q.ensure_queue()
-    run_rejection_audit(limit=3)
+    from app.intelligence.free_api_fallback import secondary_work
+    pending = q.counts().get("PENDING", 0)
+    # Keep a small quality sample even during a backlog, rather than
+    # spending three full extraction attempts before primary work is caught up.
+    with secondary_work():
+        run_rejection_audit(limit=1 if pending > 12 else 3)

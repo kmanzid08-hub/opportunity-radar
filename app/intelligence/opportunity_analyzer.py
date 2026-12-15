@@ -107,7 +107,7 @@ def analyze_opportunity(
     sectional = sectional_enabled() and len(normalized_page) > min(MAX_OPPORTUNITY_CONTENT_CHARS, 12000)
     supplied_page = section_packet(normalized_page, gemini) if sectional else _bounded_page_content(normalized_page)
     observed = list(dict.fromkeys(outgoing_links or []))
-    if sectional or (sectional_enabled() and len(normalized_page) > 6000):
+    if sectional_enabled():
         from app.intelligence.provenance import notice_url, public_url
         from urllib.parse import urlsplit
         # Supply specific notice/document links first. The full observed list
@@ -115,7 +115,7 @@ def analyze_opportunity(
         candidates = [value for link in observed if (value := public_url(link))]
         candidates.sort(key=lambda link: (not (notice_url(link) or urlsplit(link).path.lower().endswith(('.pdf', '.docx', '.doc'))),))
         selected = []
-        remaining = 2400
+        remaining = 1200
         for link in candidates:
             if len(link) + 4 <= remaining:
                 selected.append(link)
@@ -204,9 +204,9 @@ def analyze_opportunity(
         # Never persist fabricated applicant restrictions. If an explicitly
         # enabled backup exists, retry once and re-verify the evidence against
         # the actual page. No unverified quote reaches the matching pipeline.
-        from app.intelligence import openai_fallback
+        from app.intelligence import openai_fallback, free_api_fallback
 
-        if openai_fallback.fallback_enabled():
+        if openai_fallback.fallback_enabled() and not free_api_fallback.secondary_work_enabled():
             try:
                 corrected = openai_fallback.generate_structured(
                     prompt,

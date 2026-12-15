@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import deque
 from contextvars import ContextVar
+from contextlib import contextmanager
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -25,6 +26,23 @@ from sqlalchemy import select, text
 logger = logging.getLogger(__name__)
 ResponseModel = TypeVar("ResponseModel", bound=BaseModel)
 _minute_deferral: ContextVar[bool] = ContextVar("ai_minute_deferral", default=False)
+
+
+_secondary_work: ContextVar[bool] = ContextVar("ai_secondary_work", default=False)
+
+
+def secondary_work_enabled():
+    return _secondary_work.get() or os.getenv("AI_SECONDARY_BUDGET", "").strip().lower() in {"true", "1", "yes", "on"}
+
+
+@contextmanager
+def secondary_work():
+    """Mark recovery/audit work without affecting concurrent primary requests."""
+    token = _secondary_work.set(True)
+    try:
+        yield
+    finally:
+        _secondary_work.reset(token)
 
 
 def reset_minute_deferral():
@@ -281,6 +299,14 @@ def _reserve_shared_budget(config: ProviderConfig, estimate: int) -> bool:
         (f"{prefix}d:{day}:r", 1, config.rpd, day_start + timedelta(days=3)),
         (f"{prefix}d:{day}:t", estimate, config.tpd, day_start + timedelta(days=3)),
     ]
+    if secondary_work_enabled():
+        # Across ALL secondary jobs, cap combined reserved daily tokens and
+        # requests at one quarter of the existing provider allowance. The
+        # original total and minute counters are still enforced atomically.
+        requirements.extend([
+            (f"{prefix}s:{day}:r", 1, config.rpd // 4, day_start + timedelta(days=3)),
+            (f"{prefix}s:{day}:t", estimate, config.tpd // 4, day_start + timedelta(days=3)),
+        ])
     keys = [item[0] for item in requirements]
     try:
         with SessionLocal() as db:
@@ -305,6 +331,8 @@ def _reserve_shared_budget(config: ProviderConfig, estimate: int) -> bool:
                 if (present[key].count if key in present else 0) + amount > ceiling
             ]
             if blocked:
+                if any(key.startswith(f"{prefix}s:") for key in blocked):
+                    logger.info("Secondary daily AI allowance exhausted provider=%s", config.name)
                 if all(key.startswith(f"{prefix}m:") for key in blocked):
                     _minute_deferral.set(True)
                 return False
@@ -379,6 +407,50 @@ def _schema_response_format(schema: type[BaseModel]) -> dict[str, Any]:
     }
 
 
+def _instance_contract(schema):
+    """A compact field/type contract, not a schema object for the model to echo.
+
+    Pydantic still validates the full original contract, including every enum
+    and the nested evidence rules. No arbitrary fields are silently ignored.
+    """
+    root = schema.model_json_schema()
+    defs = root.get("$defs", {})
+
+    def describe(node):
+        if "$ref" in node:
+            return describe(defs[node["$ref"].rsplit("/", 1)[-1]])
+        if "enum" in node:
+            return "|".join(str(item) for item in node["enum"])
+        if "anyOf" in node:
+            return " or ".join(describe(item) for item in node["anyOf"])
+        if node.get("type") == "array":
+            return "list of " + describe(node.get("items", {}))
+        if "properties" in node:
+            return "object(" + fields(node) + ")"
+        kind = node.get("type", "value")
+        if node.get("format") == "date":
+            return "YYYY-MM-DD"
+        if "minimum" in node and "maximum" in node:
+            return f"{kind} {node['minimum']}..{node['maximum']}"
+        return kind
+
+    def fields(node):
+        required = set(node.get("required", []))
+        return "; ".join(
+            f"{key}{' (required)' if key in required else ''}: {describe(value)}"
+            for key, value in node.get("properties", {}).items()
+        )
+
+    return (
+        "Return exactly one JSON data object. These are the allowed keys and value types. "
+        "Only keys marked required must be present; omit unknown optional fields. "
+        "No schema definitions, wrappers, or extra keys. "
+        "Put eligibility_countries and all qualifications at the TOP LEVEL, "
+        "not inside bidder_eligibility. Applicant evidence must be verbatim.\n"
+        + fields(root)
+    )
+
+
 def _completion_budget(config, response_schema, prompt, system, schema_text):
     if response_schema is None:
         return 1200
@@ -409,6 +481,12 @@ def _attempt(
         json.dumps(_compact_schema(response_schema), ensure_ascii=False, separators=(",", ":"))
         if response_schema is not None else ""
     )
+    compact_instance = (
+        config.name == "nvidia" and response_schema is not None
+        and response_schema.__name__ == "OpportunityAnalysis"
+    )
+    if compact_instance:
+        schema_text = _instance_contract(response_schema)
     # A moderately larger NVIDIA allowance avoids truncating detailed tenders.
     # Groq remains conservative to respect the smaller free-tier TPM budget.
     completion_allowance = _completion_budget(config, response_schema, prompt, system_instruction, schema_text)
@@ -468,6 +546,7 @@ def _attempt(
                 # Demand JSON that satisfies our unchanged Pydantic schema.
                 # JSON mode constrains syntax, not the legal evidence checks.
                 args["messages"][0]["content"] += (
+                    "\n" + schema_text if compact_instance else
                     "\nReturn ONLY a valid JSON object, without code fences, "
                     "analysis, commentary, schema metadata, or extra fields. Follow this JSON schema:\n"
                     + schema_text

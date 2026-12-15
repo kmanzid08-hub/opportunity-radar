@@ -38,6 +38,7 @@ def normalize_opportunity_claims(data: Any, schema_name: str) -> Any:
         for field in (
             "experience_requirements", "qualification_requirements",
             "deliverables", "submission_method", "submission_address",
+            "eligibility_countries", "eligibility_requirements", "required_documents",
         ):
             if field not in nested:
                 continue

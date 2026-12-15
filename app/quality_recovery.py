@@ -28,6 +28,10 @@ class ExpiredLotSchedule(ValueError):
     """All deadlines in the actual retrieved lot schedule are past."""
 
 
+class RecoveryProviderUnavailable(ValueError):
+    """The assessment could not finish; this is not a semantic rejection."""
+
+
 class ProcurementIndex(ValueError):
     """A verified general directory, not a single procurement notice."""
 
@@ -59,6 +63,43 @@ def _age(db, marker, stamp):
     return stamp - recorded
 
 
+FAILURE_BASE_HOURS = {"provider": 1, "network": 3, "review": 12, "hold": 24}
+FAILURE_MAX_HOURS = {"provider": 6, "network": 24, "review": 48, "hold": 72}
+
+
+def record_recovery_failure(key, kind):
+    # One durable streak marker per hour per candidate, shared by all workers.
+    # Every marker fits the existing 100-character checkpoint key. Count only
+    # recent failures after the latest successful recovery.
+    stamp = q.now()
+    q.record_checkpoint("quality-" + kind + ":" + key)
+    q.record_checkpoint("quality-failed:" + key)
+    q.record_checkpoint("quality-failure:" + stamp.strftime("%Y%m%d%H") + ":" + key)
+
+
+def progressive_delay(db, key, stamp):
+    if _age(db, "quality-failed:" + key, stamp) is None:
+        return timedelta(0)
+    last_success = _age(db, "quality-recovered:" + key, stamp)
+    cutoff = stamp - timedelta(days=7)
+    if last_success is not None:
+        cutoff = max(cutoff, stamp - last_success)
+    failures = list(db.scalars(select(q.ScanCheckpoint.completed_at).where(
+        q.ScanCheckpoint.name.like("quality-failure:%:" + key),
+        q.ScanCheckpoint.completed_at > cutoff,
+    ).order_by(q.ScanCheckpoint.completed_at.desc()).limit(4)))
+    if not failures:
+        return timedelta(0)
+    kinds = [(age, kind) for kind in FAILURE_BASE_HOURS
+             if (age := _age(db, "quality-" + kind + ":" + key, stamp)) is not None]
+    if not kinds:
+        return timedelta(0)
+    age, kind = min(kinds)
+    delay = timedelta(hours=min(FAILURE_MAX_HOURS[kind],
+                                FAILURE_BASE_HOURS[kind] * (2 ** (len(failures) - 1))))
+    return max(timedelta(0), delay - age)
+
+
 def recovery_due(db, key, stamp, *, positive=False):
     if db.get(q.ScanCheckpoint, "quality-index:" + key) is not None:
         return False
@@ -66,6 +107,8 @@ def recovery_due(db, key, stamp, *, positive=False):
     if resolved is not None and (not positive or resolved < timedelta(days=7)):
         return False
     if not positive and db.get(q.ScanCheckpoint, "quality-recovered:" + key):
+        return False
+    if progressive_delay(db, key, stamp) > timedelta(0):
         return False
     hold = _age(db, "quality-hold:" + key, stamp)
     if hold is not None and hold < timedelta(hours=24):
@@ -156,6 +199,8 @@ def run_quality_recovery(limit=3, *, fetcher=None, analyze=None, save=None, cand
             raw.deadline = deadline
             result = analyze(raw, country_context=raw.country_context,
                              force_reanalysis=True, require_verified=True)
+            if result.status is OpportunityProcessingStatus.ERROR:
+                raise RecoveryProviderUnavailable("Provider could not complete fresh assessment")
             if (result.status is not OpportunityProcessingStatus.VERIFIED
                 or result.analysis is None or result.analysis.deadline != deadline):
                 raise ValueError("Independent fresh assessment not verified")
@@ -173,15 +218,19 @@ def run_quality_recovery(limit=3, *, fetcher=None, analyze=None, save=None, cand
             log.info("Quality recovery all_lots_expired url=%s", display_url(old.source_url))
         except Exception as exc:
             deferred += 1
-            # Missing/ambiguous evidence is not an outage. Keep it available
-            # for subsequent source changes but stop spending every scan on it.
-            if isinstance(exc, ValueError) and str(exc) in {
+            if isinstance(exc, RecoveryProviderUnavailable):
+                kind = "provider"
+            elif isinstance(exc, ValueError) and str(exc) in {
                 "No unique explicit current submission deadline",
                 "Multiple lot deadlines require separate lot assessment",
             }:
-                q.record_checkpoint("quality-hold:" + key)
-            elif not isinstance(exc, ValueError) or str(exc) == "Current notice unavailable":
-                q.record_checkpoint("quality-network:" + key)
+                kind = "hold"
+            elif isinstance(exc, ValueError) and str(exc) == "Independent fresh assessment not verified":
+                kind = "review"
+            else:
+                kind = "network"
+            record_recovery_failure(key, kind)
+            log.info("Quality recovery cooldown kind=%s key=%s", kind, key[:12])
             log.warning("Quality recovery deferred type=%s reason=%s url=%s",
                         type(exc).__name__,
                         str(exc) if type(exc) is ValueError and str(exc) in {
