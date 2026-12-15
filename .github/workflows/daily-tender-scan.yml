@@ -34,7 +34,7 @@ permissions:
 
 jobs:
   gate:
-    if: ${{ (github.event_name != 'push' || contains(github.event.head_commit.message, '[run-scan]')) && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') }}
+    if: ${{ (github.event_name != 'push' || contains(github.event.head_commit.message, '[run-scan]')) && (github.event_name != 'workflow_run' || (github.event.workflow_run.event != 'workflow_run' && (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
     outputs:
@@ -202,7 +202,7 @@ jobs:
           GEMINI_API_KEY: ''
           OPENAI_API_KEY: ''
           BRAVE_API_KEY: ''
-        run: python -m pytest -q tests/test_conservative_ai_normalization.py tests/test_ai_response_recovery_20261206.py tests/test_unverified_bidder_evidence_recovery.py tests/test_nvidia_structured_json_mode.py tests/test_ai_quota_refund.py tests/test_matching_diagnostics.py tests/test_crawler_navigation_and_ai_formats.py tests/test_durable_candidate_queue.py tests/test_company_matching_recovery.py tests/test_business_source_yield.py tests/test_opportunity_quality.py tests/test_ai_prompt_efficiency.py tests/test_notice_recovery_20261212.py tests/test_scan_reliability_20261212.py tests/test_hourly_recovery_20261214.py tests/test_priority_throughput_20261215.py tests/test_backlog_match_reliability_20261215.py tests/test_quota_pacing_20261215.py
+        run: python -m pytest -q tests/test_conservative_ai_normalization.py tests/test_ai_response_recovery_20261206.py tests/test_unverified_bidder_evidence_recovery.py tests/test_nvidia_structured_json_mode.py tests/test_ai_quota_refund.py tests/test_matching_diagnostics.py tests/test_crawler_navigation_and_ai_formats.py tests/test_durable_candidate_queue.py tests/test_company_matching_recovery.py tests/test_business_source_yield.py tests/test_opportunity_quality.py tests/test_ai_prompt_efficiency.py tests/test_notice_recovery_20261212.py tests/test_scan_reliability_20261212.py tests/test_hourly_recovery_20261214.py tests/test_priority_throughput_20261215.py tests/test_backlog_match_reliability_20261215.py tests/test_quota_pacing_20261215.py tests/test_remaining_reliability_20261215.py
 
       - name: Scan and qualify newly discovered opportunities with AI
         id: ingestion
@@ -212,12 +212,14 @@ jobs:
           CANDIDATE_QUOTA_RECOVERY: 'true'
           CANDIDATE_QUOTA_PACING: 'true'
           BACKLOG_DISCOVERY_CONTROL: 'true'
+          TYPED_QUEUE_RECOVERY: 'true'
         run: python -m app.automation_run
 
       - name: Match existing verified notices to new business profiles
         if: ${{ success() || steps.ingestion.outcome == 'failure' }}
         env:
           MATCH_PRIMARY_FIRST: 'true'
+          GEMINI_MATCH_RETRY_MODEL: ${{ vars.GEMINI_MATCH_RETRY_MODEL || 'gemini-3.8-flash' }}
         run: python -m app.backfill_matches
 
       - name: Audit current company matching decisions
@@ -229,3 +231,46 @@ jobs:
         env:
           SECTIONAL_NOTICE_ANALYSIS: 'true'
         run: python -m app.quality_audit
+
+
+  local_shadow:
+    # Model installation and download are credential-free. Inference runs
+    # offline against the same shared data using only the DB credential.
+    needs: [gate, scan]
+    if: ${{ always() && needs.gate.outputs.should_run == 'true' && (needs.scan.result == 'success' || needs.scan.result == 'failure') && vars.LOCAL_MATCH_SHADOW_ENABLED != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ENABLE_INTERNAL_SCHEDULER: 'false'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      DO_NOT_TRACK: '1'
+      LOCAL_MATCH_MODEL_CACHE: '.cache/local-matching-model'
+    steps:
+      - name: Check out tested local shadow engine
+        uses: actions/checkout@v4
+        with:
+          ref: global-saas-development
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-local-match.txt
+      - name: Install local CPU inference dependencies
+        run: pip install -r requirements.txt -r requirements-local-match.txt
+      - name: Restore public model weights
+        uses: actions/cache@v4
+        with:
+          path: .cache/local-matching-model
+          key: local-multilingual-minilm-v1-${{ runner.os }}-${{ hashFiles('requirements-local-match.txt') }}
+      - name: Prepare weights using synthetic public text only
+        env:
+          DATABASE_URL: 'sqlite:///./local-model-smoke.db'
+        run: python -m app.local_match_shadow --warm-model
+      - name: Evaluate local semantic shadow without external inference
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          HF_HUB_OFFLINE: '1'
+        run: python -m app.local_match_shadow
