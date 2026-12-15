@@ -211,12 +211,12 @@ def claim(*, oldest_first=False):
         return result
 
 
-def finish(key, token, *, error=None, attempts=1, screened=False):
+def finish(key, token, *, error=None, attempts=1, screened=False, progress=False):
     stamp = now()
     values = dict(lease_token=None, lease_until=None, last_error=error)
     if error:
         # Preserve all failures indefinitely; repeated failures become less frequent.
-        values.update(state="PENDING", next_attempt_at=stamp + timedelta(minutes=min(1440, 15 * 2 ** min(attempts-1, 7))))
+        values.update(state="PENDING", next_attempt_at=stamp + timedelta(minutes=15 if progress else min(1440, 15 * 2 ** min(attempts-1, 7))))
     else:
         values.update(state="SCREENED" if screened else "DONE", completed_at=stamp)
     with SessionLocal() as db:
