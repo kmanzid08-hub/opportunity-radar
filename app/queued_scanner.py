@@ -161,6 +161,21 @@ def process_one(raw):
 
 
 def drain():
+    if not enabled("CANDIDATE_QUOTA_PACING"):
+        return _drain()
+    from app.intelligence.free_api_fallback import pace_primary_requests
+    # Preserve the existing ten-minute processing envelope, with at most
+    # five minutes of actual waiting. The context never reaches matching,
+    # interactive requests, secondary recovery, or the separate audit step.
+    with pace_primary_requests(deadline=time.monotonic() + 600, max_wait_seconds=300) as pacer:
+        try:
+            return _drain()
+        finally:
+            log.info("Primary quota pacing pauses=%s waited_seconds=%.1f recovered_requests=%s",
+                     pacer.pauses, pacer.waited_seconds, pacer.recovered)
+
+
+def _drain():
     totals = dict(attempted=0, new=0, existing=0, rejected=0, review=0, screened=0, deferred=0, errors=0)
     consecutive = 0
     by_source = defaultdict(Counter)
@@ -174,7 +189,7 @@ def drain():
     started = time.monotonic()
     healthy = 0
     quota_pauses = 0
-    from app.intelligence.free_api_fallback import reset_minute_deferral, minute_deferral_seen
+    from app.intelligence.free_api_fallback import reset_minute_deferral, minute_deferral_seen, primary_pacing_enabled
     from app.intelligence.notice_sections import reset_section_progress, section_progress
     while totals["attempted"] < target:
         if adaptive and time.monotonic() - started >= 600:
@@ -217,7 +232,8 @@ def drain():
                 # Wait only after an observed minute-window exhaustion, with
                 # no quota increases and at most two pauses per scan.
                 if (
-                    enabled("CANDIDATE_QUOTA_RECOVERY") and minute_deferral_seen()
+                    not primary_pacing_enabled()
+                    and enabled("CANDIDATE_QUOTA_RECOVERY") and minute_deferral_seen()
                     and quota_pauses < 2 and time.monotonic() - started < 530
                     and totals["attempted"] < hard_cap
                 ):
