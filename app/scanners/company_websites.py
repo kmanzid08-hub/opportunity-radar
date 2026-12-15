@@ -420,14 +420,16 @@ class CompanyWebsiteScanner(BaseScanner):
                     seen_urls.add(item.source_url)
                     yield item
 
-    def iter_source_batches(self) -> Iterator[SourceScanBatch]:
+    def iter_source_batches(self, *, max_sources: int | None = None) -> Iterator[SourceScanBatch]:
         """Yield completed sites; the caller acknowledges them after AI work.
 
         An interrupted run leaves last_scanned_at unchanged so the site is due
         again next time. Already-processed notices use existing AI/URL caches.
         """
         sources = self._get_sources()
-        print(f"Found {len(sources)} organisation websites due for scanning", flush=True)
+        if max_sources is not None:
+            sources = sources[:max(0, max_sources)]
+        print(f"Selected {len(sources)} due organisation websites for scanning", flush=True)
         try:
             configured = int(os.getenv("WEBSITE_SCAN_WORKERS", "1"))
         except ValueError:
