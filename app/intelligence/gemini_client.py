@@ -364,6 +364,11 @@ class GeminiClient:
                     # Gemini then handles unsupported/over-budget evidence;
                     # OpenAI remains the last resort on provider outages.
                     public_attempt_finished = time.monotonic()
+        # Secondary public discovery/recovery/audit has its own capped free
+        # budget. Exhaustion must not spill into Gemini/OpenAI capacity needed
+        # by primary classification and private company matching.
+        if free_api_fallback.is_public_schema(response_schema) and free_api_fallback.secondary_work_enabled():
+            raise GeminiResponseError("Secondary public work deferred; community capacity or response unavailable.")
         operation = {
             "SourceAnalysis": "source analysis",
             "OpportunityAnalysis": "opportunity analysis",
