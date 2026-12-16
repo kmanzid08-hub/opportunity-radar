@@ -363,15 +363,18 @@ def recover_unchanged_match(*, profile: CompanyProfileInput, opportunity_id: int
         qualifies = (checked.score >= profile.minimum_score
                      and checked.match_strength is not MatchStrength.NOT_A_MATCH
                      and checked.applicant_eligibility is not EvidenceStatus.CONFLICT)
-        # If applying the current local rules changes anything, abstain.
-        if checked != match or qualifies != record.qualifies_for_feed:
+        # A stored exclusion remains authoritative for identical inputs. Local
+        # rules may veto a positive decision, but must never promote a negative
+        # decision just because its numerical score exceeds the threshold.
+        if checked != match or (record.qualifies_for_feed and not qualifies):
             return None
+        stored_qualifies = record.qualifies_for_feed
         record.error_reason = None
         record.matched_at = _utc_now()
         db.commit()
         log.info("Identical-input historical match restored company=%s opportunity=%s",
                  profile.company_id, opportunity_id)
-        return checked, qualifies
+        return checked, stored_qualifies
 
 
 def _persist_match(
@@ -496,7 +499,8 @@ def match_verified_opportunity(
                 if (
                     candidate.company_id != profile.company_id
                     or candidate.applicant_eligibility is not state
-                    or stored_qualifies != expected_qualifies
+                    # Reject unsafe positives, never override a valid stored veto.
+                    or (stored_qualifies and not expected_qualifies)
                     or (individual_only_conflict(opportunity) and candidate.score != 0)
                 ):
                     cached = None
