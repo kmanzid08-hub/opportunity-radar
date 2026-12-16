@@ -15,7 +15,10 @@ from app.database import SessionLocal
 from app.company_profiles import CompanyIntelligence
 from app.intelligence.company_matcher import match_company_to_opportunity
 from app.intelligence.countries import normalize_country
-from app.intelligence.eligibility import validate_match_eligibility, apply_match_eligibility
+from app.intelligence.eligibility import (
+    validate_match_eligibility, apply_match_eligibility,
+    applicant_eligibility_state, individual_only_conflict, applicant_eligibility_statement,
+)
 from app.intelligence.opportunity_pipeline import (
     load_canonical_analyses,
     OpportunityProcessingStatus,
@@ -360,15 +363,18 @@ def recover_unchanged_match(*, profile: CompanyProfileInput, opportunity_id: int
         qualifies = (checked.score >= profile.minimum_score
                      and checked.match_strength is not MatchStrength.NOT_A_MATCH
                      and checked.applicant_eligibility is not EvidenceStatus.CONFLICT)
-        # If applying the current local rules changes anything, abstain.
-        if checked != match or qualifies != record.qualifies_for_feed:
+        # A stored exclusion remains authoritative for identical inputs. Local
+        # rules may veto a positive decision, but must never promote a negative
+        # decision just because its numerical score exceeds the threshold.
+        if checked != match or (record.qualifies_for_feed and not qualifies):
             return None
+        stored_qualifies = record.qualifies_for_feed
         record.error_reason = None
         record.matched_at = _utc_now()
         db.commit()
         log.info("Identical-input historical match restored company=%s opportunity=%s",
                  profile.company_id, opportunity_id)
-        return checked, qualifies
+        return checked, stored_qualifies
 
 
 def _persist_match(
@@ -478,6 +484,29 @@ def match_verified_opportunity(
             cached = recover_unchanged_match(profile=profile, opportunity_id=opportunity_id,
                                              opportunity=opportunity, fingerprint=fingerprint)
         if cached is not None:
+            # A matching fingerprint alone cannot authorize a stale or inconsistent
+            # stored decision. Recheck the current deterministic eligibility policy
+            # and feed threshold before reusing either a cache or recovered result.
+            candidate, stored_qualifies = cached
+            try:
+                validate_match_eligibility(candidate, opportunity)
+                state = applicant_eligibility_state(opportunity)
+                expected_qualifies = (
+                    candidate.score >= profile.minimum_score
+                    and candidate.match_strength is not MatchStrength.NOT_A_MATCH
+                    and state is not EvidenceStatus.CONFLICT
+                )
+                if (
+                    candidate.company_id != profile.company_id
+                    or candidate.applicant_eligibility is not state
+                    # Reject unsafe positives, never override a valid stored veto.
+                    or (stored_qualifies and not expected_qualifies)
+                    or (individual_only_conflict(opportunity) and candidate.score != 0)
+                ):
+                    cached = None
+            except (TypeError, ValueError):
+                cached = None
+        if cached is not None:
             match, qualifies = cached
             outcomes.append(
                 CompanyMatchOutcome(
@@ -490,7 +519,6 @@ def match_verified_opportunity(
             continue
 
         try:
-            from app.intelligence.eligibility import individual_only_conflict, applicant_eligibility_statement
             if individual_only_conflict(opportunity):
                 # Only an explicit, validated individual-only constraint is
                 # sufficient for a deterministic exclusion. No speculative

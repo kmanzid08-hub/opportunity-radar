@@ -522,7 +522,7 @@ def test_opportunity_analysis_change_invalidates_cache(
 @pytest.mark.parametrize(
     ("response", "expected_error"),
     [
-        (GeminiAPIError("provider details"), "Gemini company matching failed."),
+        (GeminiAPIError("provider details"), "Company matching deferred: GeminiAPIError"),
         ({"score": 90}, "Gemini returned an invalid company match."),
     ],
     ids=["api-failure", "malformed-response"],

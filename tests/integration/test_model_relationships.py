@@ -5,6 +5,9 @@ from sqlalchemy.orm import configure_mappers
 
 from app.database import Base
 from app.models import Lead, Opportunity, Proposal, Source  # noqa: F401
+from app.candidate_queue import CandidateQueue, ScanCheckpoint  # noqa: F401
+from app.intelligence.notice_sections import NoticeSectionCache  # noqa: F401
+from app.local_match_shadow import LocalMatchShadow  # noqa: F401
 
 
 def test_all_declared_models_configure_together() -> None:
@@ -15,6 +18,10 @@ def test_all_declared_models_configure_together() -> None:
         "ai_opportunity_analysis",
         "ai_opportunity_verification",
         "automation_job_state",
+        "public_candidate_queue",
+        "public_notice_section_cache",
+        "public_scan_checkpoints",
+        "company_match_shadow",
         "company_opportunity_matches",
         "company_opportunity_triage",
         "company_opportunity_readiness",

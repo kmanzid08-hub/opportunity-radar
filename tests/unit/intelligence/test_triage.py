@@ -422,8 +422,15 @@ def test_gate_uses_cached_authoritative_flag_not_recomputed_score(
         db.commit()
     assert triage_verified_opportunity(opportunity_id)[0].status == "SKIPPED"
     analyzer.assert_not_called()
+    matcher.assert_called_once()
+    cached = matching_engine.match_verified_opportunity(opportunity_id)[0]
+    assert cached.status.value == "CACHED"
+    assert not cached.qualifies_for_feed and cached.match.score == 95
+    matcher.assert_called_once()
     with isolated_session_factory() as db:
-        db.scalar(select(CompanyOpportunityMatch)).qualifies_for_feed = True
+        stored = db.scalar(select(CompanyOpportunityMatch))
+        assert not stored.qualifies_for_feed
+        stored.qualifies_for_feed = True
         db.commit()
     assert triage_verified_opportunity(opportunity_id)[0].status == "TRIAGED"
     analyzer.assert_called_once()

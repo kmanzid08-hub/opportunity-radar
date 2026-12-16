@@ -296,7 +296,8 @@ def test_gemini_api_failure_is_an_error_and_not_cached(
         record = db.scalar(select(AIOpportunityAnalysis))
         assert record is not None
         assert record.analysis_data is None
-        assert record.error_reason == "Gemini opportunity analysis failed."
+        assert record.error_reason == "Gemini opportunity analysis failed: classification_unavailable"
+        assert outcome.retry_reason == "classification_unavailable"
 
 
 def test_identical_content_is_not_sent_to_gemini_twice(
