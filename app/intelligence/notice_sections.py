@@ -212,17 +212,22 @@ def section_packet(text, client, *, max_new=4, read=None, write=None):
     from app.intelligence.gemini_client import GeminiResponseError
     if not enabled():
         raise GeminiResponseError("Sectional public notice analysis disabled", retry_reason="document_unavailable")
+    indexed = indexed_enabled()
     chunks = sections(text)
-    if not chunks or len(chunks) > MAX_SECTIONS:
+    if not chunks or len(chunks) > (2 * MAX_SECTIONS if indexed else MAX_SECTIONS):
         raise GeminiResponseError("Notice exceeds bounded sectional extraction envelope", retry_reason="document_oversize")
     if read is None or write is None:
         NoticeSectionCache.__table__.create(bind=engine, checkfirst=True)
     read = read or _read
     write = write or _write
+    return _collect(chunks, client, indexed, max_new, read, write)
+
+
+def _collect(chunks, client, indexed, max_new, read, write):
+    from app.intelligence.gemini_client import GeminiResponseError
     new = 0
     extracted = []
     for index, chunk in enumerate(chunks, 1):
-        indexed = indexed_enabled()
         key = section_key(chunk, INDEXED_VERSION if indexed else VERSION)
         quotes = read(key)
         # Reuse old evidence only after literal verification. Never keep
@@ -265,6 +270,12 @@ def section_packet(text, client, *, max_new=4, read=None, write=None):
             if quote not in extracted:
                 extracted.append(quote)
     packet = compact_excerpts(extracted)
+    if indexed and len(packet) > MAX_PACKET_CHARS:
+        # Whole indexed spans can overwhelm the final prompt even when the
+        # requirements fit. Re-extract literal quotes from EVERY original
+        # section, sharing this attempt's remaining budget and legacy cache.
+        log.info("Indexed packet too large chars=%s; resuming literal extraction", len(packet))
+        return _collect(chunks, client, False, max_new - new, read, write)
     if not packet or len(packet) > MAX_PACKET_CHARS:
         raise GeminiResponseError("Section evidence packet empty or too large; review required", retry_reason="document_oversize" if packet else "document_unavailable")
     log.info("Section evidence complete sections=%s new=%s quotes=%s chars=%s",

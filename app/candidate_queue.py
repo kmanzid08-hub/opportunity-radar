@@ -255,15 +255,21 @@ def pending_diagnostics(stamp=None):
 
 
 def recover_indexed_deferrals(*, limit=24):
-    """Revisit the old quotation failures once after source-address rollout."""
+    """Revisit only pending documents affected by each extraction upgrade once."""
+    old = _resume_evidence("retry-policy-v3-indexed-evidence", "unsupported_quote", limit)
+    if old >= min(24, limit):
+        return old
+    return old + _resume_evidence("retry-policy-v4-literal-packet", "document_oversize", min(24, limit) - old)
+
+
+def _resume_evidence(marker, reason, limit):
     stamp = now()
-    marker = "retry-policy-v3-indexed-evidence"
     with SessionLocal() as db:
         if db.get(ScanCheckpoint, marker) is not None:
             return 0
         rows = list(db.scalars(select(CandidateQueue).where(
             CandidateQueue.state == "PENDING",
-            CandidateQueue.last_error == "unsupported_quote",
+            CandidateQueue.last_error == reason,
             CandidateQueue.next_attempt_at > stamp,
         ).order_by(CandidateQueue.priority.desc(), CandidateQueue.created_at.asc())
         .limit(max(0,min(24,limit))).with_for_update(skip_locked=True)))
