@@ -1,5 +1,5 @@
 name: Daily tender scan
-# Manual production validation of merged PR #35 (6b482ab), 2026-12-16.
+# Follow-up production job test after PR #35, 2026-12-16.
 # Watchdog heartbeat: 2026-12-14T21:00:00Z
 # Production smoke check: safe provider diagnostics and bounded opportunity prompts.
 
