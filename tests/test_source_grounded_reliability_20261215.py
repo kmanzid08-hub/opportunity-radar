@@ -260,3 +260,50 @@ def test_scheduler_skips_active_discovery_and_recovers_missed_slot():
     assert scheduler.decide(NOW,fetch_state([run(1)],[run(2)],recent|{
         2:[actual_job(scheduler.DISCOVERY,when=old)]}))[0]==scheduler.DISCOVERY
     assert scheduler.decide(NOW,fetch_state([run(1)],steps={1:[actual_job(scheduler.SCAN,conclusion="skipped")]}))[0]==scheduler.SCAN
+
+
+def test_oversized_indexed_packet_resumes_literal_pass(monkeypatch):
+    monkeypatch.setenv("SECTIONAL_NOTICE_ANALYSIS","true")
+    monkeypatch.setenv("SOURCE_INDEXED_EXTRACTION","true")
+    monkeypatch.setattr(ns,"MAX_PACKET_CHARS",30)
+    source="Firms only. " + "conditions " * 40
+    cache={}
+    calls=[]
+    def generate(prompt,schema,**kwargs):
+        calls.append(schema)
+        if schema is ns.NoticeSectionSelection:
+            return schema(span_ids=[1])
+        return schema(quotes=["Firms only."])
+    client=SimpleNamespace(generate_structured=generate)
+    def run():
+        return ns.section_packet(source,client,max_new=1,read=cache.get,write=cache.__setitem__)
+    with pytest.raises(gc.GeminiResponseError) as failure:
+        run()
+    assert failure.value.retry_reason=="document_incomplete"
+    assert run()==run()=="Firms only."
+    assert calls==[ns.NoticeSectionSelection,ns.NoticeSectionEvidence]
+
+
+def test_timeout_on_preferred_alternate_returns_to_primary(monkeypatch):
+    from app.intelligence.gemini_diagnostics import GeminiDiagnostic
+    primary, alternate="gemini-3.5-flash-lite","gemini-3.8-flash"
+    monkeypatch.setenv("GEMINI_MATCH_RETRY_MODEL",alternate)
+    monkeypatch.setattr(gc,"PROVIDER_CIRCUIT",type(gc.PROVIDER_CIRCUIT)())
+    monkeypatch.setattr(gc,"classify_gemini_error",lambda exc:GeminiDiagnostic("TIMEOUT",504,True))
+    monkeypatch.setattr("app.beta_security.reserve_ai_attempt",lambda:None)
+    calls=[]
+    def generate(**kw):
+        calls.append(kw["model"])
+        if kw["model"]==alternate:
+            raise TimeoutError()
+        return SimpleNamespace(usage_metadata=None)
+    token=gc._matching_model_preference.set((primary,alternate,float("inf")))
+    try:
+        client=gc.GeminiClient(gc.GeminiConfig(api_key="test",model=primary),
+            max_attempts=2,sleep=lambda _:None,
+            client_factory=lambda **kw:SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+        for _ in range(2):
+            client._generate("example",config=None,operation="matching")
+        assert calls==[alternate,primary,primary]
+    finally:
+        gc._matching_model_preference.reset(token)
