@@ -166,6 +166,36 @@ def test_identical_input_recovery_does_not_reuse_changed_evidence(monkeypatch):
         assert row.error_reason is None and row.match_fingerprint==fp
 
 
+def test_identical_input_recovery_preserves_authoritative_feed_veto(monkeypatch):
+    db_engine = create_engine("sqlite://")
+    CompanyOpportunityMatch.__table__.create(db_engine)
+    sessions = sessionmaker(bind=db_engine)
+    monkeypatch.setattr(matching, "SessionLocal", sessions)
+    profile = matching.CompanyProfileInput(1, {"services": ["audit"]}, 70)
+    analysis = notice()
+    match = CompanyMatch(company_id=1, score=90, match_strength="STRONG",
+                         explanation="Technical fit", recommendation="Verify requirements")
+    match = normalize_match_gaps(apply_match_eligibility(match, analysis), profile.profile)
+    fingerprint = matching.build_match_fingerprint(
+        company_profile=profile.profile, opportunity=analysis, minimum_score=70)
+    assert matching._persist_match(opportunity_id=1, profile=profile,
+                                   fingerprint=fingerprint, match=match)
+    with sessions() as db:
+        row = db.scalar(select(CompanyOpportunityMatch))
+        row.qualifies_for_feed = False
+        db.commit()
+    assert not matching._persist_match(
+        opportunity_id=1, profile=profile, fingerprint=fingerprint,
+        match=None, error_reason="Company matching deferred: MODEL_UNAVAILABLE")
+    assert matching.recover_unchanged_match(
+        profile=profile, opportunity_id=1, opportunity=analysis,
+        fingerprint=fingerprint) == (match, False)
+    with sessions() as db:
+        row = db.scalar(select(CompanyOpportunityMatch))
+        assert row.score == 90 and not row.qualifies_for_feed
+        assert row.error_reason is None
+
+
 def test_local_priority_uses_current_company_input_and_not_old_scores(monkeypatch):
     db_engine=create_engine("sqlite://")
     local.LocalMatchShadow.__table__.create(db_engine)
