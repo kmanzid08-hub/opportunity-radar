@@ -238,7 +238,9 @@ class GeminiClient:
         preference = _matching_model_preference.get()
         if alternate and preference and preference[:2] == (self.config.model, alternate) and preference[2] > time.monotonic():
             request_model = alternate
+        tried_models = set()
         for attempt in range(1, self.max_attempts + 1):
+            tried_models.add(request_model)
             from app.beta_security import reserve_ai_attempt
 
             reserve_ai_attempt()
@@ -263,20 +265,23 @@ class GeminiClient:
                 # fallback for five minutes. Retry it once within the existing
                 # attempt budget; quota errors still fail over immediately.
                 use_backup = backup_available and diagnostic.category in BACKUP_CATEGORIES
+                # A preferred alternate can itself time out. Rotate back to
+                # the configured primary and forget the failing preference.
+                rotate = bool(alternate and diagnostic.category in {"TIMEOUT", "MODEL_UNAVAILABLE"})
+                if rotate:
+                    _matching_model_preference.set(None)
                 retry_initial_unavailable = (
                     diagnostic.category == "MODEL_UNAVAILABLE" and attempt == 1
                 )
                 retrying = (
                     diagnostic.retryable
                     and attempt < self.max_attempts
-                    and (not use_backup or retry_initial_unavailable)
+                    and (not use_backup or retry_initial_unavailable or (rotate and len(tried_models) == 1))
                 )
                 self._log_attempt_failure(diagnostic, operation, attempt, retrying, model=request_model)
-                if retrying and diagnostic.category == "MODEL_UNAVAILABLE" and alternate and request_model != alternate:
-                    # Replace the ordinary 503 retry, not add a request or raise
-                    # the attempt budget. Same configured key and provider.
-                    request_model = alternate
-                    logger.info("Gemini matching retry using configured alternate Flash model=%s", request_model)
+                if retrying and rotate:
+                    request_model = self.config.model if request_model == alternate else alternate
+                    logger.info("Gemini matching retry using configured Flash model=%s", request_model)
                 if use_backup and not retrying:
                     PROVIDER_CIRCUIT.record_failure(diagnostic)
                 if not retrying:
