@@ -118,7 +118,8 @@ def test_numbered_spans_cover_source_without_new_text():
                                 ns.NoticeSectionSelection,"public","","")==400
 
 
-def test_one_time_indexed_retry_preserves_attempts_and_other_categories(monkeypatch):
+@pytest.mark.parametrize("category", ["unsupported_quote", "document_oversize"])
+def test_one_time_indexed_retry_preserves_attempts_and_other_categories(monkeypatch, category):
     db_engine=create_engine("sqlite://")
     q.CandidateQueue.__table__.create(db_engine)
     q.ScanCheckpoint.__table__.create(db_engine)
@@ -132,7 +133,7 @@ def test_one_time_indexed_retry_preserves_attempts_and_other_categories(monkeypa
         rows=list(db.scalars(select(q.CandidateQueue).order_by(q.CandidateQueue.key)))
         for i,row in enumerate(rows):
             row.next_attempt_at=stamp+timedelta(hours=3)
-            row.last_error="unsupported_quote" if i<2 else "quota_daily"
+            row.last_error=category if i<2 else "quota_daily"
             row.attempts=5
         db.commit()
     assert q.recover_indexed_deferrals()==2
