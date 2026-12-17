@@ -329,12 +329,14 @@ def test_refinement_recovers_invalid_prose_using_original_addresses(monkeypatch,
     assert ns._collect([source],None,True,0,cache.get,cache.__setitem__)==result
 
 
-def test_three_distinct_attempts_with_two_timeouts(monkeypatch):
+@pytest.mark.parametrize("category,status", [("TIMEOUT",504),("MODEL_UNAVAILABLE",503)])
+def test_three_distinct_attempts_with_two_timeouts(monkeypatch,category,status):
+    monkeypatch.setattr(f,"any_enabled",lambda:True)
     from app.intelligence.gemini_diagnostics import GeminiDiagnostic
     monkeypatch.setenv("MATCH_PRIMARY_FIRST","true")
     monkeypatch.setenv("GEMINI_MATCH_RETRY_MODEL","gemini-3.8-flash")
     monkeypatch.setattr(gc,"PROVIDER_CIRCUIT",type(gc.PROVIDER_CIRCUIT)())
-    monkeypatch.setattr(gc,"classify_gemini_error",lambda exc:GeminiDiagnostic("TIMEOUT",504,True))
+    monkeypatch.setattr(gc,"classify_gemini_error",lambda exc:GeminiDiagnostic(category,status,True))
     monkeypatch.setattr("app.beta_security.reserve_ai_attempt",lambda:None)
     calls=[]
     def generate(**kw):
