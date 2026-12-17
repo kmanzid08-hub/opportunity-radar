@@ -259,7 +259,7 @@ def recover_indexed_deferrals(*, limit=24):
     old = _resume_evidence("retry-policy-v3-indexed-evidence", "unsupported_quote", limit)
     if old >= min(24, limit):
         return old
-    return old + _resume_evidence("retry-policy-v4-literal-packet", "document_oversize", min(24, limit) - old)
+    return old + _resume_evidence("retry-policy-v5-bounded-assembly", "document_oversize", min(24, limit) - old)
 
 
 def _resume_evidence(marker, reason, limit):
