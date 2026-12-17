@@ -287,6 +287,15 @@ def _collect(chunks, client, indexed, max_new, read, write, *, refining=False):
         # section, sharing this attempt's remaining budget and legacy cache.
         log.info("Indexed packet too large chars=%s; resuming literal extraction", len(packet))
         return _collect(chunks, client, False, max_new - new, read, write, refining=True)
+    if refining and len(packet) > MAX_PACKET_CHARS and os.getenv("CANDIDATE_QUOTA_PACING") == "true":
+        # All sections verified. Reassemble overlap once, in source order,
+        # retaining even unselected clauses. Normal request budgets still apply.
+        if all(left[-OVERLAP:] == right[:OVERLAP] for left, right in zip(chunks, chunks[1:])):
+            original = chunks[0] + "".join(chunk[OVERLAP:] for chunk in chunks[1:])
+            candidate = min((packet, original), key=len)
+            if len(candidate) <= 68000:
+                log.info("Bounded large notice ready chars=%s", len(candidate))
+                return candidate
     if not packet or len(packet) > MAX_PACKET_CHARS:
         raise GeminiResponseError("Section evidence packet empty or too large; review required", retry_reason="document_oversize" if packet else "document_unavailable")
     log.info("Section evidence complete sections=%s new=%s quotes=%s chars=%s",

@@ -349,3 +349,19 @@ def test_three_distinct_attempts_with_two_timeouts(monkeypatch,category,status):
         client_factory=lambda **kw:SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
     client._generate("example",config=None,operation="matching")
     assert len(calls)==3 and set(calls)==gc.MATCH_RETRY_MODELS
+
+
+def test_completed_large_packet_preserves_source_and_limit(monkeypatch):
+    monkeypatch.setenv("CANDIDATE_QUOTA_PACING","true")
+    for count in (6,15):
+        source="".join(str(i).zfill(9)+" " for i in range(count*500))
+        chunks=ns.sections(source)
+        cache={ns.section_key(c):ns.source_spans(c) for c in chunks}
+        def run():
+            return ns._collect(chunks,None,False,0,cache.get,cache.__setitem__,refining=True)
+        if count==6:
+            assert run()==source
+        else:
+            with pytest.raises(gc.GeminiResponseError) as err:
+                run()
+            assert err.value.retry_reason=="document_oversize"
