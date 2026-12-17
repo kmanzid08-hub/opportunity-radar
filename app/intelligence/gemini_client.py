@@ -276,7 +276,10 @@ class GeminiClient:
                 retrying = (
                     diagnostic.retryable
                     and attempt < self.max_attempts
-                    and (not use_backup or retry_initial_unavailable or (rotate and len(tried_models) == 1))
+                    and (not use_backup or retry_initial_unavailable or (rotate and len(tried_models) == 1)
+                         or (rotate and os.getenv("MATCH_PRIMARY_FIRST") == "true"
+                             and self.config.model in MATCH_RETRY_MODELS
+                             and bool(MATCH_RETRY_MODELS - tried_models)))
                 )
                 self._log_attempt_failure(diagnostic, operation, attempt, retrying, model=request_model)
                 if retrying and rotate:
