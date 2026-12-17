@@ -308,3 +308,18 @@ def test_timeout_on_preferred_alternate_returns_to_primary(monkeypatch):
         assert calls==[alternate,primary,primary]
     finally:
         gc._matching_model_preference.reset(token)
+
+
+def test_refinement_recovers_invalid_prose_using_original_addresses(monkeypatch):
+    source="Only firms may apply. " + "public text "*70
+    cache={}
+    monkeypatch.setattr(ns,"MAX_PACKET_CHARS",300)
+    def generate(prompt,schema,**kwargs):
+        if schema is ns.NoticeSectionEvidence:
+            raise gc.GeminiResponseError("invalid",retry_reason="structured_output")
+        return schema(span_ids=[1])
+    result=ns._collect([source],SimpleNamespace(generate_structured=generate),
+                       True,4,cache.get,cache.__setitem__)
+    assert result.startswith("Only firms may apply.") and result in source
+    assert len(result)<=220
+    assert ns._collect([source],None,True,0,cache.get,cache.__setitem__)==result

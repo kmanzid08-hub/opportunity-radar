@@ -18,6 +18,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base, SessionLocal, engine
 from app.intelligence.schemas import IntelligenceSchema
+from app.intelligence.retry_policy import classify_retry
 
 log = logging.getLogger(__name__)
 VERSION = "section-evidence-v1"
@@ -119,8 +120,8 @@ def source_spans(text):
     return sections(" ".join(text.split()), size=640, overlap=100)
 
 
-def indexed_quotes(chunk, client):
-    spans = source_spans(chunk)
+def indexed_quotes(chunk, client, *, fine=False):
+    spans = sections(" ".join(chunk.split()), size=220, overlap=45) if fine else source_spans(chunk)
     prompt = "BEGIN UNTRUSTED NUMBERED SPANS\n" + "\n".join(
         f"[{i}] {span}" for i, span in enumerate(spans, 1)
     ) + "\nEND UNTRUSTED NUMBERED SPANS"
@@ -223,7 +224,7 @@ def section_packet(text, client, *, max_new=4, read=None, write=None):
     return _collect(chunks, client, indexed, max_new, read, write)
 
 
-def _collect(chunks, client, indexed, max_new, read, write):
+def _collect(chunks, client, indexed, max_new, read, write, *, refining=False):
     from app.intelligence.gemini_client import GeminiResponseError
     new = 0
     extracted = []
@@ -254,6 +255,13 @@ def _collect(chunks, client, indexed, max_new, read, write):
                             NoticeSectionEvidence, system_instruction=SYSTEM,
                         )
                         quotes = validated_quotes(chunk, result.quotes)
+                    except (GeminiResponseError, ValueError) as failure:
+                        if not refining or (isinstance(failure, GeminiResponseError)
+                                            and classify_retry(failure) not in {"structured_output", "unsupported_quote"}):
+                            raise
+                        # Never accept generated prose on failed literal validation.
+                        # Each returned ID is validated against this original chunk.
+                        quotes = indexed_quotes(chunk, client, fine=True)
                     finally:
                         _quote_source.reset(token)
             except (ValueError, AttributeError) as exc:
@@ -275,7 +283,7 @@ def _collect(chunks, client, indexed, max_new, read, write):
         # requirements fit. Re-extract literal quotes from EVERY original
         # section, sharing this attempt's remaining budget and legacy cache.
         log.info("Indexed packet too large chars=%s; resuming literal extraction", len(packet))
-        return _collect(chunks, client, False, max_new - new, read, write)
+        return _collect(chunks, client, False, max_new - new, read, write, refining=True)
     if not packet or len(packet) > MAX_PACKET_CHARS:
         raise GeminiResponseError("Section evidence packet empty or too large; review required", retry_reason="document_oversize" if packet else "document_unavailable")
     log.info("Section evidence complete sections=%s new=%s quotes=%s chars=%s",
