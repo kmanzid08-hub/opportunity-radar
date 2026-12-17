@@ -1,5 +1,5 @@
 name: Daily tender scan
-# Follow-up production queue recovery PR 38 A
+# Follow-up production queue recovery PR 38 B
 # Watchdog heartbeat: 2026-12-14T21:00:00Z
 # Production smoke check: safe provider diagnostics and bounded opportunity prompts.
 
