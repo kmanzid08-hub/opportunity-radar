@@ -266,6 +266,7 @@ def test_scheduler_skips_active_discovery_and_recovers_missed_slot():
 def test_oversized_indexed_packet_resumes_literal_pass(monkeypatch):
     monkeypatch.setenv("SECTIONAL_NOTICE_ANALYSIS","true")
     monkeypatch.setenv("SOURCE_INDEXED_EXTRACTION","true")
+    monkeypatch.delenv("CANDIDATE_QUOTA_PACING",raising=False)
     monkeypatch.setattr(ns,"MAX_PACKET_CHARS",30)
     source="Firms only. " + "conditions " * 40
     cache={}
@@ -310,12 +311,15 @@ def test_timeout_on_preferred_alternate_returns_to_primary(monkeypatch):
         gc._matching_model_preference.reset(token)
 
 
-def test_refinement_recovers_invalid_prose_using_original_addresses(monkeypatch):
+@pytest.mark.parametrize("paced", ["true", "false"])
+def test_refinement_recovers_invalid_prose_using_original_addresses(monkeypatch, paced):
+    monkeypatch.setenv("CANDIDATE_QUOTA_PACING",paced)
     source="Only firms may apply. " + "public text "*70
     cache={}
     monkeypatch.setattr(ns,"MAX_PACKET_CHARS",300)
     def generate(prompt,schema,**kwargs):
         if schema is ns.NoticeSectionEvidence:
+            assert paced=="false"
             raise gc.GeminiResponseError("invalid",retry_reason="structured_output")
         return schema(span_ids=[1])
     result=ns._collect([source],SimpleNamespace(generate_structured=generate),
@@ -323,3 +327,23 @@ def test_refinement_recovers_invalid_prose_using_original_addresses(monkeypatch)
     assert result.startswith("Only firms may apply.") and result in source
     assert len(result)<=220
     assert ns._collect([source],None,True,0,cache.get,cache.__setitem__)==result
+
+
+def test_three_distinct_attempts_with_two_timeouts(monkeypatch):
+    from app.intelligence.gemini_diagnostics import GeminiDiagnostic
+    monkeypatch.setenv("MATCH_PRIMARY_FIRST","true")
+    monkeypatch.setenv("GEMINI_MATCH_RETRY_MODEL","gemini-3.8-flash")
+    monkeypatch.setattr(gc,"PROVIDER_CIRCUIT",type(gc.PROVIDER_CIRCUIT)())
+    monkeypatch.setattr(gc,"classify_gemini_error",lambda exc:GeminiDiagnostic("TIMEOUT",504,True))
+    monkeypatch.setattr("app.beta_security.reserve_ai_attempt",lambda:None)
+    calls=[]
+    def generate(**kw):
+        calls.append(kw["model"])
+        if len(calls)<3:
+            raise TimeoutError()
+        return SimpleNamespace(usage_metadata=None)
+    client=gc.GeminiClient(gc.GeminiConfig(api_key="test",model="gemini-3.5-flash-lite"),
+        max_attempts=3,sleep=lambda _:None,
+        client_factory=lambda **kw:SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+    client._generate("example",config=None,operation="matching")
+    assert len(calls)==3 and set(calls)==gc.MATCH_RETRY_MODELS
