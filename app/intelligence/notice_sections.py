@@ -18,6 +18,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base, SessionLocal, engine
 from app.intelligence.schemas import IntelligenceSchema
+from app.intelligence.retry_policy import classify_retry
 
 log = logging.getLogger(__name__)
 VERSION = "section-evidence-v1"
@@ -256,7 +257,7 @@ def _collect(chunks, client, indexed, max_new, read, write, *, refining=False):
                         quotes = validated_quotes(chunk, result.quotes)
                     except (GeminiResponseError, ValueError) as failure:
                         if not refining or (isinstance(failure, GeminiResponseError)
-                                            and failure.retry_reason not in {"structured_output", "unsupported_quote"}):
+                                            and classify_retry(failure) not in {"structured_output", "unsupported_quote"}):
                             raise
                         # Never accept generated prose on failed literal validation.
                         # Each returned ID is validated against this original chunk.
