@@ -245,7 +245,10 @@ def _collect(chunks, client, indexed, max_new, read, write, *, refining=False):
                 log.info("Section evidence deferred completed=%s total=%s", index - 1, len(chunks))
                 raise GeminiResponseError("Sectional extraction incomplete; cached progress retained", retry_reason="document_incomplete")
             try:
-                if indexed:
+                if refining and os.getenv("CANDIDATE_QUOTA_PACING", "").lower() == "true":
+                    # Avoid a full provider cascade generating already-failing prose.
+                    quotes = indexed_quotes(chunk, client, fine=True)
+                elif indexed:
                     quotes = indexed_quotes(chunk, client)
                 else:
                     token = _quote_source.set(chunk)
