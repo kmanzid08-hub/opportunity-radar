@@ -281,6 +281,10 @@ class GeminiClient:
                 self._log_attempt_failure(diagnostic, operation, attempt, retrying, model=request_model)
                 if retrying and rotate:
                     request_model = self.config.model if request_model == alternate else alternate
+                    if (request_model in tried_models and os.getenv("MATCH_PRIMARY_FIRST") == "true"
+                            and self.config.model in MATCH_RETRY_MODELS):
+                        # Only use an unused allowed Flash model on an already budgeted retry.
+                        request_model = next(iter(sorted(MATCH_RETRY_MODELS - tried_models)), request_model)
                     logger.info("Gemini matching retry using configured Flash model=%s", request_model)
                 if use_backup and not retrying:
                     PROVIDER_CIRCUIT.record_failure(diagnostic)
