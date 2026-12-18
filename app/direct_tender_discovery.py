@@ -145,6 +145,24 @@ class DirectFetcher:
         return raw
 
 
+def ranked_results(results, seen):
+    """Choose four distinct links across the response within the fetch budget."""
+    def priority(item):
+        title = (getattr(item, "title", "") or "").casefold()
+        label = title + " " + item.url.casefold()
+        notice = bool(re.search(r"tender|consultanc|proposal|rfp|expression.of.interest|terms.of.reference|invitation.to.bid", label))
+        service = any(re.search(pattern, label) for _, pattern in PUBLIC_TOPICS)
+        outdated = bool(re.search(r"\b(?:19|20)\d{2}\b", title)) and all(
+            int(year) < q.now().year - 1 for year in re.findall(r"\b(?:19|20)\d{2}\b", title))
+        return 2 * notice + service - 4 * outdated
+
+    unique = {}
+    for item in results:
+        if item.url not in seen:
+            unique.setdefault(item.url, item)
+    return sorted(unique.values(), key=priority, reverse=True)[:4]
+
+
 def discover(profiles, *, search=None, fetcher=None, limit=3):
     search = search or SourceDiscovery(country="Rwanda")._search
     fetcher = fetcher or DirectFetcher()
@@ -164,9 +182,7 @@ def discover(profiles, *, search=None, fetcher=None, limit=3):
             failed += 1
             log.warning("Direct search failed type=%s", type(exc).__name__)
             continue
-        for result in results[:4]:
-            if result.url in seen:
-                continue
+        for result in ranked_results(results, seen):
             seen.add(result.url)
             try:
                 raw = fetcher.fetch(result)
