@@ -5,11 +5,9 @@ name: Daily tender scan
 
 on:
   schedule:
-    # UTC triggers at minutes 7, 27, 47 (same minute offsets in Kigali).
+    # UTC triggers at minutes 7, 17, 27, 37, 47, 57 (same minute offsets in Kigali).
     # Gate automatic triggers against actual recent ingestion starts.
-    - cron: "7 * * * *"
-    - cron: "27 * * * *"
-    - cron: "47 * * * *"
+    - cron: "7,17,27,37,47,57 * * * *"
   workflow_run:
     workflows: ["Website discovery"]
     types: [completed]
