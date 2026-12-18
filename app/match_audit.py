@@ -47,6 +47,7 @@ def main() -> None:
                 Opportunity.last_seen_at.desc()
             ).limit(500)
         ))
+        titles = {n.id: " ".join((n.title or "").casefold().split()) for n in notices}
         ids = {notice.id for notice in notices}
         analyses = load_canonical_analyses(db, ids)
         verified = {
@@ -98,6 +99,7 @@ def main() -> None:
     log.info("Match audit verified_notices=%s active_companies=%s", len(verified), len(profiles))
     for profile in profiles:
         counts = Counter()
+        seen_titles = set()
         top: list[tuple[int, int, str]] = []
         for opportunity_id, analysis in verified.items():
             record = lookup.get((profile.company_id, opportunity_id))
@@ -120,8 +122,16 @@ def main() -> None:
             reasons = match_exclusion_reasons(outcome, profile.minimum_score)
             for reason in reasons:
                 counts[reason] += 1
+            if outcome.qualifies_for_feed:
+                title = titles[opportunity_id]
+                counts["repeat"] += int(bool(title) and title in seen_titles)
+                counts["borderline"] += int(match.score < profile.minimum_score + 5)
+                counts["strong"] += int(match.score >= 85)
+                seen_titles.add(title)
             if not outcome.qualifies_for_feed:
                 top.append((match.score, opportunity_id, ",".join(reasons)))
+        log.info("Qualified distribution company=%s within_five=%s at_least_85=%s repeated_titles=%s",
+                 profile.company_id, counts["borderline"], counts["strong"], counts["repeat"])
         evidence = profile_evidence_counts(profile)
         log.info(
             "Match audit company=%s verified=%s threshold=%s qualified=%s "
