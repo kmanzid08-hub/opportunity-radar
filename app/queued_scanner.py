@@ -103,6 +103,11 @@ def discover(profiles):
     if limited and (not max_sources or added >= allowance):
         log.info("Discretionary publisher discovery postponed pending intake target=%s added=%s", allowance, added)
         return found, added, errors
+    if limited and max_sources == 16 and not enabled("SOURCE_SCAN_RECOVERY_ONLY"):
+        from app.search_budget import blocked_keys, key_for
+        if key_for("brave") in blocked_keys():
+            max_sources = 24
+            log.warning("Search cooldown: expanding saved publisher coverage to %s due sites", max_sources)
     scanner = CompanyWebsiteScanner()
     publisher_completed = 0
     try:
