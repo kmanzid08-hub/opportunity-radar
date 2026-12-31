@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
+from app.search_budget import SearchPaused
 
 from sqlalchemy import select
 
@@ -621,6 +622,8 @@ def _run_sharded_discovery() -> int:
                     raise RuntimeError(
                         f"Discovery slot {slot} incomplete: {failed}/{attempted} queries failed"
                     )
+            except SearchPaused:
+                raise
             except Exception as exc:
                 failures += 1
                 print(
@@ -659,6 +662,14 @@ def _run_sharded_discovery() -> int:
 
 
 def main() -> int:
+    try:
+        return run_due_discovery()
+    except SearchPaused as exc:
+        print(f"::warning::Website search deferred ({exc}). No slot acknowledged. Saved publishers remain active.")
+        return 0
+
+
+def run_due_discovery() -> int:
     """
     Execute Website Discovery when due.
 
