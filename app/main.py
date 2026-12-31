@@ -138,6 +138,14 @@ def parse_list_field(
     return items
 
 
+def chosen_opportunity():
+    # Evaluate within this workspace. A selection elsewhere cannot reveal a notice.
+    return or_(
+        pursuit_column("is_lead").is_(True),
+        pursuit_column("status").in_(("Interested", "Preparing proposal", "Applied")),
+    )
+
+
 def opportunity_archive_condition(
     now: datetime,
 ) -> ColumnElement[bool]:
@@ -210,7 +218,7 @@ def opportunity_inbox_condition(
     )
 
     return or_(
-        pursuit_column("is_lead").is_(True),
+        chosen_opportunity(),
 
         and_(
             pursuit_column("is_lead").is_(False),
@@ -1169,6 +1177,11 @@ def home(
             CompanyOpportunityMatch.match_strength == match_strength.upper()
         )
 
+    # Exclude unchosen past deadlines even from historical filters, keeping
+    # underlying records for linked proposals, audit and deadline extensions.
+    statement = statement.where(or_(
+        Opportunity.deadline.is_(None), Opportunity.deadline >= today, chosen_opportunity()
+    ))
     if deadline_filter == "archived":
         statement = statement.where(
             archive_condition
