@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 
+from zoneinfo import ZoneInfo
 from sqlalchemy import select
 
 from app.database import SessionLocal
@@ -79,7 +80,7 @@ def opportunity_has_expired(
     if deadline is None:
         return False
 
-    return deadline < date.today()
+    return deadline < current_utc_time().astimezone(ZoneInfo("Africa/Kigali")).date()
 
 
 def clean_organisation_name(
@@ -107,7 +108,7 @@ def update_expiry_status(
         opportunity.is_expired = expired
         record_changed = True
 
-    if expired and opportunity.status in ACTIVE_STATUSES:
+    if expired and not getattr(opportunity, "is_lead", False) and opportunity.status in ("New", "Seen"):
         opportunity.status = "Expired"
         record_changed = True
 
@@ -359,6 +360,7 @@ def mark_expired_opportunities() -> int:
         if updated_count:
             db.commit()
 
+    print(f"Expiry refresh updated={updated_count} timezone=Africa/Kigali")
     return updated_count
 
 
