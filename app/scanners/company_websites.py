@@ -426,6 +426,8 @@ class CompanyWebsiteScanner(BaseScanner):
         An interrupted run leaves last_scanned_at unchanged so the site is due
         again next time. Already-processed notices use existing AI/URL caches.
         """
+        from app.search_budget import blocked_keys
+        self._cooldowns = blocked_keys()
         sources = self._get_sources()
         if max_sources is not None:
             sources = sources[:max(0, max_sources)]
@@ -450,7 +452,9 @@ class CompanyWebsiteScanner(BaseScanner):
 
         def scan_in_worker(source: Source, number: int) -> SourceScanBatch:
             # Requests sessions must never be shared by worker threads.
-            return type(self)()._crawl_source(source, number, total)
+            worker = type(self)()
+            worker._cooldowns = getattr(self, "_cooldowns", set())
+            return worker._crawl_source(source, number, total)
 
         remaining = iter(enumerate(sources, start=1))
         # Submit no more than twice the worker count: AI can be much slower
@@ -876,6 +880,12 @@ class CompanyWebsiteScanner(BaseScanner):
             ):
                 continue
 
+            from app.search_budget import key_for, block, cooldown, now
+            blocked = getattr(self, "_cooldowns", set())
+            host_key = "host:" + (urlparse(current_url).hostname or "")
+            if key_for(current_url) in blocked or key_for(host_key) in blocked:
+                continue
+
             if not self._can_fetch(
                 current_url
             ):
@@ -924,6 +934,20 @@ class CompanyWebsiteScanner(BaseScanner):
                 )
 
             except requests.RequestException as exc:
+                response = getattr(exc, "response", None)
+                status = getattr(response, "status_code", 0)
+                if status in (403, 404, 410, 429):
+                    target = host_key if status == 429 else current_url
+                    blocked.add(key_for(target))
+                    block(target, cooldown(status, response.headers.get("Retry-After"), now()))
+                    if status == 429:
+                        print("  Publisher rate limited. Deferring remaining pages.")
+                        break
+                    if current_url == start_url and status in (404, 410):
+                        root = self._normalise_url(urlparse(start_url)._replace(
+                            path="/", params="", query="", fragment="").geturl())
+                        if root and root not in visited:
+                            queue.insert(0, (root, 0))
                 print(
                     "  Could not load page: "
                     f"{current_url}"
