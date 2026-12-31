@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from typing import Annotated, cast
 
 from fastapi import (
@@ -147,7 +148,7 @@ def opportunity_archive_condition(
 
     settings = get_settings()
 
-    today = now.date()
+    today = now.astimezone(ZoneInfo("Africa/Kigali")).date()
 
     stale_before = now - timedelta(
         days=(
@@ -193,7 +194,7 @@ def opportunity_inbox_condition(
 
     settings = get_settings()
 
-    today = now.date()
+    today = now.astimezone(ZoneInfo("Africa/Kigali")).date()
 
     stale_before = now - timedelta(
         days=(
@@ -239,7 +240,7 @@ def get_dashboard_metrics(
     on the dashboard.
     """
 
-    today = now.date()
+    today = now.astimezone(ZoneInfo("Africa/Kigali")).date()
 
     tomorrow = now + timedelta(
         days=1
@@ -1003,7 +1004,7 @@ def personalize_dashboard_metrics(
     Scanner/source statistics remain operational/global.
     """
 
-    today = now.date()
+    today = now.astimezone(ZoneInfo("Africa/Kigali")).date()
 
     start_of_week = (
         today
@@ -1126,7 +1127,7 @@ def home(
     match_strength: Annotated[str | None, Query()] = None,
 ):
     now = current_utc_time()
-    today = now.date()
+    today = now.astimezone(ZoneInfo("Africa/Kigali")).date()
 
     inbox_condition = (
         opportunity_inbox_condition(
