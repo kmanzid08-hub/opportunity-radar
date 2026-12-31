@@ -15,22 +15,6 @@ from app.source_discovery import SourceDiscovery
 logger = logging.getLogger("opportunity_radar.automation")
 
 
-def archive_unselected(db, today):
-    """Soft-archive only shared notices with no legacy or workspace pursuit."""
-    from sqlalchemy import exists, select, update
-    from app.models import Opportunity as O
-    from app.beta_models import WorkspaceOpportunity as W
-
-    touched = exists(select(W.id).where(W.opportunity_id == O.id))
-    result = db.execute(update(O).where(
-        O.workspace_id.is_(None), O.deadline.is_not(None), O.deadline < today,
-        O.is_expired.is_(False), O.is_lead.is_(False), O.status == "New",
-        O.user_notes.is_(None), O.assigned_to.is_(None), O.lead_status.is_(None),
-        O.next_action.is_(None), O.lead_notes.is_(None), ~touched,
-    ).values(is_expired=True).execution_options(synchronize_session=False))
-    return result.rowcount
-
-
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
     database_url = os.environ.get("DATABASE_URL", "")
@@ -40,7 +24,7 @@ def main() -> None:
         raise RuntimeError(
             "Scheduled discovery requires the shared PostgreSQL DATABASE_URL"
         )
-    if not os.environ.get("BRAVE_API_KEY", "").strip():
+    if not os.environ.get("BRAVE_API_KEY", "").strip() and os.getenv("AUTOMATION_MODE") in {"all", "discover"}:
         raise RuntimeError("BRAVE_API_KEY is required for source discovery")
     if not os.environ.get("GEMINI_API_KEY", "").strip():
         raise RuntimeError("GEMINI_API_KEY is required for AI evaluation")
@@ -67,14 +51,10 @@ def main() -> None:
             raise RuntimeError("All Brave discovery queries failed")
 
     if mode in {"all", "scan", "scheduled"}:
-        from app.database import SessionLocal
-        from datetime import datetime
-        from zoneinfo import ZoneInfo
-        with SessionLocal() as db:
-            count = archive_unselected(db, datetime.now(ZoneInfo("Africa/Kigali")).date())
-            db.commit()
-        logger.info("Expired unselected opportunities archived=%s", count)
         logger.info("Scanning saved sources and evaluating business matches")
+        if os.getenv("QUEUE_PROCESS_ONLY", "").lower() == "true":
+            from app.scanner import mark_expired_opportunities
+            logger.info("Expiry refresh updated=%s", mark_expired_opportunities())
         run_scanner()
         logger.info("Opportunity scanning and matching finished")
 
