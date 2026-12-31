@@ -6,6 +6,8 @@ Run after the scanner/backfill to learn why relevant notices miss the feed.
 from __future__ import annotations
 
 from collections import Counter
+from zoneinfo import ZoneInfo
+from app.intelligence.eligibility import validate_match_eligibility, applicant_eligibility_state, individual_only_conflict
 from datetime import datetime, timezone
 import logging
 from sqlalchemy import or_, select
@@ -36,7 +38,7 @@ def main() -> None:
         log.warning("Match audit: no active company profiles")
         return
 
-    today = datetime.now(timezone.utc).date()
+    today = datetime.now(ZoneInfo("Africa/Kigali")).date()
     with SessionLocal() as db:
         notices = list(db.scalars(
             select(Opportunity).where(
@@ -123,6 +125,16 @@ def main() -> None:
             for reason in reasons:
                 counts[reason] += 1
             if outcome.qualifies_for_feed:
+                try:
+                    validate_match_eligibility(match, analysis)
+                    if (match.company_id != profile.company_id
+                            or match.applicant_eligibility != applicant_eligibility_state(analysis)
+                            or individual_only_conflict(analysis)
+                            or reasons != ("qualified",)):
+                        counts["policy_flags"] += 1
+                except (ValueError, TypeError):
+                    counts["policy_flags"] += 1
+                counts["checked"] += 1
                 title = titles[opportunity_id]
                 counts["repeat"] += int(bool(title) and title in seen_titles)
                 counts["borderline"] += int(match.score < profile.minimum_score + 5)
@@ -132,6 +144,8 @@ def main() -> None:
                 top.append((match.score, opportunity_id, ",".join(reasons)))
         log.info("Qualified distribution company=%s within_five=%s at_least_85=%s repeated_titles=%s",
                  profile.company_id, counts["borderline"], counts["strong"], counts["repeat"])
+        log.info("Qualification recheck company=%s checked=%s policy_flags=%s",
+                 profile.company_id, counts["checked"], counts["policy_flags"])
         evidence = profile_evidence_counts(profile)
         log.info(
             "Match audit company=%s verified=%s threshold=%s qualified=%s "

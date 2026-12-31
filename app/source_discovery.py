@@ -34,6 +34,7 @@ from sqlalchemy import func, or_, select
 
 from app.database import SessionLocal
 from app.models import Source
+from app import search_budget as budget
 load_dotenv()
 
 
@@ -454,6 +455,8 @@ class SourceDiscovery:
 
                 try:
                     results = self._search(query)
+                except budget.SearchPaused:
+                    raise
                 except Exception as exc:
                     failed_queries += 1
                     query_failed = True
@@ -703,12 +706,20 @@ class SourceDiscovery:
             "safesearch": "moderate",
         }
 
+        budget.reserve(getattr(self, "search_channel", "publisher"))
         response = self.session.get(
             self.API_URL,
             params=params,
             timeout=self.REQUEST_TIMEOUT,
         )
 
+        if response.status_code in (402, 429):
+            at = budget.now()
+            monthly = response.status_code == 402 and "monthly" in response.text.lower()
+            until = budget.next_month(at) if monthly else budget.cooldown(
+                response.status_code, response.headers.get("Retry-After"), at)
+            budget.block("brave", until)
+            raise budget.SearchPaused(f"Brave HTTP {response.status_code} until {until.isoformat()}")
         if not response.ok:
             raise RuntimeError(
                 f"Brave Search returned HTTP {response.status_code}: "

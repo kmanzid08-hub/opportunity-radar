@@ -24,7 +24,7 @@ def main() -> None:
         raise RuntimeError(
             "Scheduled discovery requires the shared PostgreSQL DATABASE_URL"
         )
-    if not os.environ.get("BRAVE_API_KEY", "").strip():
+    if not os.environ.get("BRAVE_API_KEY", "").strip() and os.getenv("AUTOMATION_MODE") in {"all", "discover"}:
         raise RuntimeError("BRAVE_API_KEY is required for source discovery")
     if not os.environ.get("GEMINI_API_KEY", "").strip():
         raise RuntimeError("GEMINI_API_KEY is required for AI evaluation")
@@ -52,6 +52,9 @@ def main() -> None:
 
     if mode in {"all", "scan", "scheduled"}:
         logger.info("Scanning saved sources and evaluating business matches")
+        if os.getenv("QUEUE_PROCESS_ONLY", "").lower() == "true":
+            from app.scanner import mark_expired_opportunities
+            logger.info("Expiry refresh updated=%s", mark_expired_opportunities())
         run_scanner()
         logger.info("Opportunity scanning and matching finished")
 

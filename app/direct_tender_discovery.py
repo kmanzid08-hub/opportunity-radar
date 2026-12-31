@@ -164,7 +164,11 @@ def ranked_results(results, seen):
 
 
 def discover(profiles, *, search=None, fetcher=None, limit=3):
-    search = search or SourceDiscovery(country="Rwanda")._search
+    from app.search_budget import SearchPaused
+    if search is None:
+        provider = SourceDiscovery(country="Rwanda")
+        provider.search_channel = "direct"
+        search = provider._search
     fetcher = fetcher or DirectFetcher()
     found = added = failed = executed = 0
     seen = set()
@@ -178,6 +182,10 @@ def discover(profiles, *, search=None, fetcher=None, limit=3):
         executed += 1
         try:
             results = search(query)
+        except SearchPaused as exc:
+            executed -= 1
+            log.warning("Direct search paused (%s). Saved publishers and job board remain active.", exc)
+            break
         except Exception as exc:
             failed += 1
             log.warning("Direct search failed type=%s", type(exc).__name__)
