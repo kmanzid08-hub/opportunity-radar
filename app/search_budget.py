@@ -64,6 +64,12 @@ def blocked_keys():
             State.job_name.like("radar:block:%"), State.last_success_at > now())))
 
 
+def allowance(channel, at):
+    """Release the existing daily limits gradually across eight UTC slots."""
+    limit = {"direct": 8, "publisher": 18}[channel]
+    return limit * (at.astimezone(timezone.utc).hour // 3 + 1) // 8
+
+
 def reserve(channel):
     # 26 requests/day across both workflows, at most 806 in a 31-day month.
     at = now()
@@ -74,8 +80,8 @@ def reserve(channel):
         if row and row.last_success_at and row.last_success_at.replace(tzinfo=timezone.utc) > at:
             raise SearchPaused("provider cooldown active")
         spent = len(list(db.scalars(select(State.job_name).where(State.job_name.like(prefix + "%")))))
-        if spent >= {"direct": 8, "publisher": 18}[channel]:
-            raise SearchPaused(f"{channel} daily request budget reached")
+        if spent >= allowance(channel, at):
+            raise SearchPaused(f"{channel} three-hour allocation reached; remaining daily quota reserved for later slots")
         db.execute(delete(State).where(
             (State.job_name.like("radar:search:%") | State.job_name.like("radar:block:%")),
             State.last_success_at < at - timedelta(days=2)))
