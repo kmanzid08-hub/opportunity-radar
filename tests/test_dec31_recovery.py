@@ -65,3 +65,32 @@ def test_kigali_and_pursuit(local, monkeypatch):
 def test_retry_and_dead_link(local):
     assert budget.cooldown(429, "7200", local) == local + timedelta(hours=2)
     assert budget.cooldown(404, None, local) == local + timedelta(days=7)
+
+
+def test_three_hour_budget_is_paced(local, monkeypatch):
+    at = local.replace(hour=0, minute=5)
+    monkeypatch.setattr(budget, "now", lambda: at)
+    for slot in range(8):
+        assert budget.allowance("direct", at) == slot + 1
+        assert budget.allowance("publisher", at) == (slot + 1) * 18 // 8
+        budget.reserve("direct")
+        with pytest.raises(budget.SearchPaused):
+            budget.reserve("direct")
+        at += timedelta(hours=3)
+
+
+def test_three_hour_duplicate_cutoff():
+    from app.workflow_recovery import cutoff_for, SCAN, DISCOVERY
+    at = datetime(2027, 1, 1, 12, 5, tzinfo=timezone.utc)
+    for workflow in (SCAN, DISCOVERY):
+        assert cutoff_for(workflow, at) == at - timedelta(hours=2, minutes=30)
+        assert cutoff_for(workflow, at + timedelta(hours=3)) == at + timedelta(minutes=30)
+
+
+def test_publisher_rotation_interleaves_markets_and_moves_attempted_queries():
+    from app.scheduled_discovery import _ordered_publisher_queries
+    at = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    first = _ordered_publisher_queries(["Rwanda", "Kenya"], {})
+    assert [row[3] for row in first[:2]] == ["Rwanda", "Kenya"]
+    second = _ordered_publisher_queries(["Rwanda", "Kenya"], {first[0][4]: at})
+    assert second[-1][4] == first[0][4]
