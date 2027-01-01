@@ -5,11 +5,8 @@ name: Daily tender scan
 
 on:
   schedule:
-    # UTC triggers at minutes 7, 17, 27, 37, 47, 57 (same minute offsets in Kigali).
-    # Gate automatic triggers against actual recent ingestion starts.
-    - cron: "7,37 * * * *"
-    - cron: "17,47 * * * *"
-    - cron: "27,57 * * * *"
+    # Three-hour UTC slots; redundant delivery attempts pass the ingestion gate.
+    - cron: "7,27,47 */3 * * *"
   workflow_run:
     workflows: ["Website discovery"]
     types: [completed]
@@ -71,9 +68,9 @@ jobs:
                   now = datetime.now(timezone.utc)
                   # Count actual ingestion, including a partially completed
                   # scan. A red conclusion caused by retained deferrals must
-                  # not launch another scan every twenty minutes.
-                  cutoff = min(now.replace(minute=0, second=0, microsecond=0),
-                               now - timedelta(minutes=30))
+                  # not launch duplicate scans inside a three-hour slot.
+                  slot = now.replace(hour=now.hour - now.hour % 3, minute=0, second=0, microsecond=0)
+                  cutoff = min(slot, now - timedelta(hours=2, minutes=30))
                   runs = fetch("/workflows/daily-tender-scan.yml/runs?branch=main&per_page=30")["workflow_runs"]
                   for run in runs:
                       if str(run["id"]) == os.environ["GITHUB_RUN_ID"]:
