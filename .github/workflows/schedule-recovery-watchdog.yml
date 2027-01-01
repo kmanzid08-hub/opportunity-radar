@@ -2,7 +2,7 @@ name: Schedule recovery watchdog
 
 on:
   schedule:
-    # Independent checks staggered between the tender workflow's own triggers.
+    # Lightweight checks only; ingestion and discovery are guarded to three-hour slots.
     - cron: "4,34 * * * *"
     - cron: "19,49 * * * *"
   workflow_dispatch:
