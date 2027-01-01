@@ -23,12 +23,10 @@ def parse_time(value):
 
 
 def cutoff_for(workflow, now):
-    if workflow == SCAN:
-        return min(now.replace(minute=0, second=0, microsecond=0), now-timedelta(minutes=30))
-    if workflow == DISCOVERY:
-        return min(now.replace(hour=now.hour-now.hour%2, minute=0, second=0, microsecond=0),
-                   now-timedelta(minutes=45))
-    raise ValueError("Unrecognized scheduled workflow")
+    if workflow not in STEPS:
+        raise ValueError("Unrecognized scheduled workflow")
+    slot = now.replace(hour=now.hour-now.hour%3, minute=0, second=0, microsecond=0)
+    return min(slot, now-timedelta(hours=2, minutes=30))
 
 
 def workflow_state(workflow, now, fetch):
@@ -74,7 +72,7 @@ def main():
         with urlopen(Request(base+path,headers=headers), timeout=15) as response:
             return json.load(response)
 
-    # On API failure, fail closed; the separate hourly external watchdog
+    # On API failure, fail closed; the separate three-hour external watchdog
     # remains an additional recovery route.
     workflow, scan, discovery = decide(datetime.now(timezone.utc),fetch)
     print(f"Recovery watchdog: scan={scan} discovery={discovery} selected={workflow}")

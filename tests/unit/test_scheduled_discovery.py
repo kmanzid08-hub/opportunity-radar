@@ -274,7 +274,7 @@ def test_all_failed_brave_queries_do_not_advance_success_clock(
     record_success.assert_not_called()
 
 
-def test_two_hour_shard_is_idempotent_and_preserves_other_slots(
+def test_three_hour_rotation_is_idempotent_and_preserves_daily_budget(
     monkeypatch: pytest.MonkeyPatch, isolated_session_factory
 ) -> None:
     from app.models import AutomationJobState
@@ -288,22 +288,23 @@ def test_two_hour_shard_is_idempotent_and_preserves_other_slots(
     monkeypatch.setattr(scheduled_discovery, "_utc_now", lambda: when)
     monkeypatch.setattr(scheduled_discovery, "_discovery_countries", lambda: ["Rwanda"])
     from unittest.mock import Mock
-    run = Mock(return_value={"queries_executed": 4, "failed_queries": 0})
+    run = Mock(return_value={"queries_executed": 1, "failed_queries": 0})
     monkeypatch.setattr(scheduled_discovery, "_run_country_discovery", run)
     assert scheduled_discovery.main() == 0
     assert scheduled_discovery.main() == 0
-    # First invocation covers the current slot and one missed slot;
-    # the next invocation progresses the backlog without rerunning either.
-    assert run.call_count == 4
+    # Slot 3 receives three requests, then a duplicate invocation does no work.
+    assert run.call_count == 3
     with isolated_session_factory() as db:
         names = [row.job_name for row in db.query(AutomationJobState).all()]
-        assert "website_discovery_slot_2026-11-18_5" in names
-        assert "website_discovery_slot_2026-11-17_0" in names
-        assert "website_discovery_slot_2026-11-17_1" in names
-        assert "website_discovery_slot_2026-11-17_2" in names
+        assert "website_discovery_v2_2026-11-18_3" in names
+        assert sum(name.startswith("website_query:") for name in names) == 3
+    from datetime import timedelta
+    when += timedelta(hours=3)
+    assert scheduled_discovery.main() == 0
+    assert run.call_count == 5
 
 
-def test_failed_shard_remains_due(
+def test_failed_queries_are_retained_in_rotation(
     monkeypatch: pytest.MonkeyPatch, isolated_session_factory
 ) -> None:
     from app.models import AutomationJobState
@@ -320,9 +321,11 @@ def test_failed_shard_remains_due(
     monkeypatch.setattr(scheduled_discovery, "_discovery_countries", lambda: ["Rwanda"])
     monkeypatch.setattr(
         scheduled_discovery, "_run_country_discovery",
-        lambda _countries: {"queries_executed": 4, "failed_queries": 4},
+        lambda _countries: {"queries_executed": 1, "failed_queries": 1},
     )
-    with pytest.raises(RuntimeError, match="still require retry"):
+    with pytest.raises(RuntimeError, match="retained in rotation"):
         scheduled_discovery.main()
     with isolated_session_factory() as db:
-        assert db.query(AutomationJobState).count() == 0
+        names = [row.job_name for row in db.query(AutomationJobState).all()]
+        assert sum(name.startswith("website_query:") for name in names) == 3
+        assert "website_discovery_v2_2026-11-18_3" in names

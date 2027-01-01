@@ -3,7 +3,9 @@ from __future__ import annotations
 import os
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
-from app.search_budget import SearchPaused
+from app.search_budget import SearchPaused, allowance
+from hashlib import sha256
+from app.discovery.categories import DISCOVERY_CATEGORIES
 
 from sqlalchemy import select
 
@@ -561,103 +563,82 @@ def _run_country_discovery(
     return summary
 
 
-def _run_sharded_discovery() -> int:
-    """Recover missed two-hour discovery slots without overwhelming providers.
+def _publisher_query_key(country, query):
+    return "website_query:" + sha256((country.casefold() + "\n" + query).encode()).hexdigest()[:40]
 
-    A scheduled invocation performs the current slot and up to one previously
-    missed slot (including yesterday), oldest first. Each successful slot has
-    its own durable checkpoint; partially failed slots are retried.
+
+def _ordered_publisher_queries(countries, attempts):
+    """Oldest attempt first, interleaving markets for never-attempted queries."""
+    items = []
+    for country_index, country in enumerate(countries):
+        queries = [query for category in DISCOVERY_CATEGORIES
+                   for query in category.queries_for(country)]
+        for index, query in enumerate(queries):
+            key = _publisher_query_key(country, query)
+            stamp = attempts.get(key)
+            if stamp is not None and stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            items.append((stamp or datetime.min.replace(tzinfo=timezone.utc),
+                          index, country_index, country, key))
+    return sorted(items)
+
+
+def _run_sharded_discovery() -> int:
+    """Rotate individual publisher queries fairly across eight UTC slots.
+
+    Missed slots do not generate a burst of catch-up requests. A completed
+    query is not repeated just because the next query is quota-deferred.
     """
     now = _utc_now()
-    kigali = ZoneInfo("Africa/Kigali")
-    local = now.astimezone(kigali)
-    current_date = local.date()
-    current_slot = local.hour // 2
-    candidates = []
-    # Allow yesterday's unfinished slots to be recovered after downtime.
-    for day in (current_date - timedelta(days=1), current_date):
-        for slot in range(12):
-            if day == current_date and slot > current_slot:
-                continue
-            candidates.append((day, slot))
+    slot = now.hour // 3
+    slot_name = f"website_discovery_v2_{now.date()}_{slot}"
     with SessionLocal() as db:
-        completed = {
-            state.job_name
-            for state in db.scalars(
-                select(AutomationJobState).where(
-                    AutomationJobState.job_name.like("website_discovery_slot_%"),
-                    AutomationJobState.last_success_at.is_not(None),
-                )
-            )
-        }
-
-    current = (current_date, current_slot)
-    missed = [
-        pair for pair in candidates
-        if pair != current
-        and f"website_discovery_slot_{pair[0].isoformat()}_{pair[1]}" not in completed
-    ]
-    # Prioritize current discovery, then the oldest missed slot. This bounds
-    # API consumption to two slices per invocation.
-    due = [
-        pair for pair in [current, *missed]
-        if f"website_discovery_slot_{pair[0].isoformat()}_{pair[1]}" not in completed
-    ][:2]
-    if not due:
-        print("Website discovery: no outstanding slots", flush=True)
-        return 0
-
-    original = os.environ.get("DISCOVERY_SHARD_INDEX")
+        if db.get(AutomationJobState, slot_name):
+            print("Website discovery: current slot already completed")
+            return 0
+        attempts = {row.job_name: row.last_success_at for row in db.scalars(
+            select(AutomationJobState).where(
+                AutomationJobState.job_name.like("website_query:%")))}
+    prior = allowance("publisher", now - timedelta(hours=3)) if slot else 0
+    limit = allowance("publisher", now) - prior
+    due = _ordered_publisher_queries(_discovery_countries(), attempts)[:limit]
+    original = os.environ.get("DISCOVERY_QUERY_INDEX")
     failures = 0
     try:
-        for day, slot in due:
-            slot_name = f"website_discovery_slot_{day.isoformat()}_{slot}"
-            print(f"Sharded website discovery: slot={slot}/12 date={day}", flush=True)
-            os.environ["DISCOVERY_SHARD_INDEX"] = str(slot)
+        for _, index, _, country, key in due:
+            os.environ["DISCOVERY_QUERY_INDEX"] = str(index)
             try:
-                summary = _run_country_discovery(_discovery_countries())
-                attempted = int(summary.get("queries_executed", 0))
-                failed = int(summary.get("failed_queries", 0))
-                if attempted == 0 or failed > 0:
-                    raise RuntimeError(
-                        f"Discovery slot {slot} incomplete: {failed}/{attempted} queries failed"
-                    )
+                summary = _run_country_discovery([country])
+                if not summary.get("queries_executed") or summary.get("failed_queries"):
+                    failures += 1
             except SearchPaused:
                 raise
             except Exception as exc:
                 failures += 1
-                print(
-                    f"Discovery slot {slot} failed; checkpoint retained for retry: "
-                    f"{type(exc).__name__}: {exc}",
-                    flush=True,
-                )
-                continue
-
+                print(f"Publisher query failed: {type(exc).__name__}: {exc}", flush=True)
+            # Record an attempt, not a claim of successful discovery.
             with SessionLocal() as db:
-                state = db.get(AutomationJobState, slot_name)
-                if state is None:
-                    db.add(
-                        AutomationJobState(job_name=slot_name, last_success_at=_utc_now())
-                    )
+                row = db.get(AutomationJobState, key)
+                if row is None:
+                    db.add(AutomationJobState(job_name=key, last_success_at=_utc_now()))
                 else:
-                    state.last_success_at = _utc_now()
-                from sqlalchemy import delete
-                cutoff = (current_date - timedelta(days=14)).isoformat()
-                db.execute(
-                    delete(AutomationJobState).where(
-                        AutomationJobState.job_name.like("website_discovery_slot_%"),
-                        AutomationJobState.job_name < f"website_discovery_slot_{cutoff}",
-                    )
-                )
+                    row.last_success_at = _utc_now()
                 db.commit()
-            print(f"Discovery slot {slot} completed", flush=True)
     finally:
         if original is None:
-            os.environ.pop("DISCOVERY_SHARD_INDEX", None)
+            os.environ.pop("DISCOVERY_QUERY_INDEX", None)
         else:
-            os.environ["DISCOVERY_SHARD_INDEX"] = original
+            os.environ["DISCOVERY_QUERY_INDEX"] = original
+    with SessionLocal() as db:
+        from sqlalchemy import delete
+        db.add(AutomationJobState(job_name=slot_name, last_success_at=_utc_now()))
+        db.execute(delete(AutomationJobState).where(
+            AutomationJobState.job_name.like("website_discovery_v2_%"),
+            AutomationJobState.last_success_at < now - timedelta(days=14)))
+        db.commit()
+    print(f"Publisher rotation: {len(due)} attempted, {failures} failed", flush=True)
     if failures:
-        raise RuntimeError(f"{failures} discovery slot(s) still require retry")
+        raise RuntimeError(f"{failures} publisher queries failed; retained in rotation")
     return 0
 
 

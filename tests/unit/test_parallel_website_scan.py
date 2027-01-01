@@ -26,7 +26,9 @@ def source(i: int) -> Source:
     )
 
 
-def test_daily_scan_uses_independent_http_sessions_for_parallel_sources(monkeypatch):
+def test_daily_scan_uses_independent_http_sessions_for_parallel_sources(monkeypatch, isolated_session_factory):
+    from app import search_budget
+    monkeypatch.setattr(search_budget, "SessionLocal", isolated_session_factory)
     monkeypatch.setenv("WEBSITE_SCAN_WORKERS", "4")
     items=[source(i) for i in range(1, 6)]
     monkeypatch.setattr(CompanyWebsiteScanner, "_get_sources", lambda self: items)

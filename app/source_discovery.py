@@ -369,7 +369,7 @@ class SourceDiscovery:
         }:
             try:
                 self._retry_failed_source_analyses(
-                    limit=3 if os.getenv("DISCOVERY_SHARD_INDEX") else 12
+                    limit=3 if (os.getenv("DISCOVERY_SHARD_INDEX") or os.getenv("DISCOVERY_QUERY_INDEX")) else 12
                 )
             except Exception as exc:
                 # A failed recovery pass must not block new Brave discovery.
@@ -389,7 +389,22 @@ class SourceDiscovery:
         # per Rwanda day without bursting all requests in one 20-minute run.
         # Unsharded, manual discovery is unchanged.
         shard_text = os.getenv("DISCOVERY_SHARD_INDEX", "").strip()
-        if shard_text:
+        query_index = os.getenv("DISCOVERY_QUERY_INDEX", "").strip()
+        if query_index:
+            selected = int(query_index)
+            count = sum(len(queries) for _, queries in category_queries)
+            if not 0 <= selected < count:
+                raise ValueError("DISCOVERY_QUERY_INDEX out of range")
+            offset = 0
+            batches = []
+            for category, queries in category_queries:
+                batches.append((category, tuple(
+                    query for index, query in enumerate(queries)
+                    if offset + index == selected
+                )))
+                offset += len(queries)
+            category_queries = tuple(batches)
+        elif shard_text:
             try:
                 shard_index = int(shard_text)
             except ValueError as exc:
