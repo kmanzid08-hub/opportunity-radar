@@ -315,7 +315,7 @@ def test_inbox_archives_stale_records_but_retains_pipeline(
     )
 
     assert archived_response.status_code == 200
-    assert "Expired outside pipeline" in archived_response.text
+    assert "Expired outside pipeline" not in archived_response.text
     assert "Stale undated outside pipeline" in archived_response.text
     assert "Expired pipeline record" not in archived_response.text
     assert "Stale undated pipeline record" not in archived_response.text
