@@ -45,6 +45,8 @@ def _raw(index: int) -> RawOpportunity:
 def test_site_acknowledged_only_after_all_ai_processing(
     monkeypatch, isolated_session_factory
 ):
+    from app import search_budget
+    monkeypatch.setattr(search_budget, "SessionLocal", isolated_session_factory)
     monkeypatch.setenv("WEBSITE_SCAN_WORKERS", "1")
     monkeypatch.setattr(company_websites, "SessionLocal", isolated_session_factory)
     monkeypatch.setattr(scanner, "SessionLocal", isolated_session_factory)
