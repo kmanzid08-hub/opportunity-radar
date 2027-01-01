@@ -1,4 +1,5 @@
 name: Schedule recovery watchdog
+# Verify deployed three-hour recovery policy 2027-01-01.
 
 on:
   schedule:
