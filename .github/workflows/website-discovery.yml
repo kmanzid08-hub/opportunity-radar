@@ -2,11 +2,10 @@ name: Website discovery
 # Watchdog heartbeat: 2026-12-14T20:00:00Z
 
 on:
-  # Discover and retain newly found websites every Rwanda calendar day; monitor publisher announcements and PDF notices.
+  # Rotate publisher search queries every three-hour UTC slot.
   # The Python job keeps durable last-success state to avoid duplicate runs.
   schedule:
-    - cron: "41 */2 * * *"
-      timezone: "Africa/Kigali"
+    - cron: "41 */3 * * *"
   workflow_run:
     workflows: ["Daily tender scan"]
     types: [completed]
@@ -23,7 +22,7 @@ on:
     paths:
       - .github/workflows/website-discovery.yml
 
-# Recovery verification: independent discovery queue and 12-slot catch-up.
+# Recovery verification: independent discovery queue and paced query rotation.
 
 concurrency:
   group: opportunity-radar-${{ github.workflow }}
@@ -67,7 +66,7 @@ jobs:
       DISCOVERY_SHARDED: "true"
       AI_SHARED_PROVIDER_BUDGETS: "true"
       AI_SECONDARY_BUDGET: "true"
-      # Watchdog runs follow the normal durable two-hour shard checkpoints.
+      # Watchdog runs follow the normal durable three-hour query checkpoints.
       FORCE_WEBSITE_DISCOVERY: ${{ (github.event_name == 'workflow_dispatch' && inputs.watchdog != true) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-discovery]') && !contains(github.event.head_commit.message, '[watchdog]')) }}
 
     steps:
@@ -102,14 +101,14 @@ jobs:
                   return False
               try:
                   now = datetime.now(timezone.utc)
-                  slot = now.replace(hour=now.hour - now.hour % 2, minute=0, second=0, microsecond=0)
-                  cutoff = min(slot, now - timedelta(minutes=45))
+                  slot = now.replace(hour=now.hour - now.hour % 3, minute=0, second=0, microsecond=0)
+                  cutoff = min(slot, now - timedelta(hours=2, minutes=30))
                   should_run = True
                   if os.environ["GITHUB_EVENT_NAME"] == "workflow_run":
                       with open(os.environ["GITHUB_EVENT_PATH"]) as handle:
                           upstream = json.load(handle)["workflow_run"]
                       should_run = step_started(upstream["id"], "scan",
-                          "Scan and qualify newly discovered opportunities with AI", now - timedelta(minutes=60))
+                          "Scan and qualify newly discovered opportunities with AI", cutoff)
                   if should_run:
                       scans = fetch("/workflows/daily-tender-scan.yml/runs?branch=main&per_page=15")["workflow_runs"]
                       if any(run["status"] in {"in_progress", "queued", "waiting", "pending", "requested"} for run in scans):
